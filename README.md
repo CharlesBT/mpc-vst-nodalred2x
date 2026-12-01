@@ -125,16 +125,19 @@ Then remove NodalRed2x from its tracks and add it again (or reopen the project),
 ![OSC/FILTER page](docs/screenshots/filter.png)
 
 ## Building from source
-You need Docker, Python 3 with Pillow, a checkout of [mpc-vst-plugins](https://github.com/open-mpc/mpc-vst-plugins) (`MPC_VST`, default
-`~/mpc-vst-plugins`) and the MPC plugin builder SDK (`MPC_SDK`, default `~/mpc-plugin-builder-sdk`).
+You need Docker, Python 3 with Pillow and a checkout of [mpc-vst-plugins](https://github.com/open-mpc/mpc-vst-plugins) with
+`tools/sdk_zip.py` (`MPC_VST`, default `~/mpc-vst-plugins`). The build uses the pinned [MPC Plugin SDK 1.1](vendor/mpc-plugin-builder-sdk/UPSTREAM.md).
+Set `MPC_SDK` to use another SDK 1.1 checkout.
 ```
 tests/run.sh                  # offline host test of the native plugin (x86, ASan/UBSan) with your ROM in data/roms
-./build-sdk.sh                # aarch64 plugin folder in build/sdk/ (./build-sdk.sh beta: "NodalRed2x 2 Beta", its own uid)
+./build.sh                    # SDK 1.1 ARM64 plugin folder in build/sdk/
+./build-sdk.sh beta           # "NodalRed2x 2 Beta", its own uid and developer data
 tools/make_tui.py --preview   # the native skin (skins/) and offline previews in docs/skin-preview/
-tools/package_catalog.sh      # dist/NodalRed2x-<version>-mpc-aarch64.zip, -mpc-sdk.zip, SHA256SUMS
+./release.sh                  # build and package the same native binary for OpenMPC and VST2 Plugins
 ```
 `tools/gen_sdk_params.py` keeps the released parameter order (`params.lock`, append only). `src/VENDORED.md` lists the small local patches to
-the vendored gearmulator source.
+the vendored gearmulator source. The build validates the ARM64 binary and skin with the SDK validator, and packaging repeats the check
+on the extracted SDK ZIP. The instrument targets standalone 64-bit MPC models. SDK 1.1's MPC Sample support is for effects.
 
 ## Credits
 NodalRed2x for MPC is built on other people's work. See [CREDITS.md](CREDITS.md) for the details.

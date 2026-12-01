@@ -118,7 +118,7 @@ FIELDS = set()                                         # (w, h) of every display
 FIELD_KEY = {"bank_name": "bank_index", "preset_name": "preset"}
 
 
-def definitions():
+def definitions(keyboard_widgets):
     def knob_def(strip, size=KNOB, frames=101):
         return component([
             entry("focus", "Focus", focus_style(), "-6 -6 %d %d" % (size + 12, size + 12), visible="WhenFocussed"),
@@ -130,7 +130,10 @@ def definitions():
         ("actions", [{"version": 1, "onAction": "Focus Lost", "handler": "Focus Lost", "handleName": "Focus Lost", "additionalData": ""}]),
         ("overlayType", "Knob With Header"), ("scaleType", "Linear"), ("polarityType", "Unipolar"),
         ("showMinusSign", True), ("handleName", "Data")), "0 0 1280 800", focus="Yes")], ignore=True)
-    out = [{"key": "knob overlay", "value": overlay}]
+    keyboard_def = component(keyboard_widgets)
+    keyboard_def["hideQLinkBounds"] = True
+    out = [{"key": "knob overlay", "value": overlay},
+           {"key": "favourite keyboard", "value": keyboard_def}]
     for size in KNOB_SIZES:
         out.append({"key": kname(size), "value": knob_def(kname(size) + ".png", size)})
     for w, h in sorted(FIELDS):      # an invisible value slider over a live name: the data wheel, a Q-Link or a drag steps it
@@ -198,8 +201,8 @@ class Page:
         self.kids.append(entry(key, kname(size), {"version": 1, "handleName": "Data"},
                                "%d %d %d %d" % (cx - size // 2, cy - size // 2, size, size), remap=P(key), focus="Yes"))
         self.kids.append(label("%d %d 100 26" % (cx - 50, cy + r + 23), key, 24, hexcol(A.INK), style="Bold"))
-        hw = 62 if size >= KNOB else 56
-        self.pos[key] = (cx - hw, cy - r - (76 if stage else 54), cx + hw, cy + r + 50)
+        hw = max(size // 2, 50)
+        self.pos[key] = (cx - hw, cy - size // 2, cx + hw, cy + r + 49)
 
     def leds(self, key, x, y, w, cap=None, rh=28, labels=None, cols=1, order=None, navy=False, cyc=True):
         """a choice as the original skin's segmented buttons: one slate button per option, red while it is the choice (radio Buttons)"""
@@ -243,7 +246,7 @@ class Page:
         button(self.kids, key, "%d %d %d %d" % (cx - w // 2, cy - h // 2, w, h), on, off)
 
     # Q-Link blocks
-    def block(self, keys, rect=None, pad=3):
+    def block(self, keys, rect=None, pad=10):
         ks = [k for k in keys if k]
         if rect is None:
             boxes = [self.pos[k] for k in ks]
@@ -258,7 +261,11 @@ class Page:
         A.section(self.art, x0, y0, x1, y1, title)
 
     def tabs(self, bgfile):
-        kids = [entry("bg", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bgfile}, "0 0 1280 628")] + self.kids + self.panels + self.overlay
+        kids = [entry("bg", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": bgfile}, "0 0 1280 628")] + self.kids + self.panels
+        if self.overlay:
+            ind = ["IndexedEnabling/1/2/Parameter %d" % PI("kb_open")]
+            kids.append(entry("favourite keyboard", "favourite keyboard", {"version": 1, "handleName": "Data"},
+                              "0 0 1280 628", ind=ind))
         out = []
         for sub, blocks in enumerate(self.subs):
             groups = ["%d %d %d %d" % (r[0], r[1], r[2] - r[0], r[3] - r[1]) for _, r in blocks]
@@ -329,8 +336,8 @@ def page_main(fn):
     for i, (k, c) in enumerate(b):
         pg.knob(k, 850 + i * 120, 482, c)
     pg.block([k for k, _ in a]); pg.block([k for k, _ in b])
-    pg.block(["gain", "bend_range", "Portamento", "unison_detune"])
-    pg.block(["bank_index", "preset"], rect=(x0 - 4, y0 - 4, x1 + 4, y1 + 4))
+    pg.block(["gain", "bend_range", "Portamento", "unison_detune"], rect=(1, 116, 772, 626))
+    pg.block(["bank_index", "preset"], rect=(x0 - 10, y0 - 10, x1 + 10, y1 + 10))
     keyboard(pg)
     return pg
 
@@ -395,7 +402,7 @@ def page_banks(fn):
     stepper(16, 84, 294, 24, "bank_page_text", "bank_page_prev", "bank_page_next", title="BANKS")
     stepper(1006, 84, 258, 24, "patch_page_text", "patch_page_prev", "patch_page_next")
     pg.art = Image.alpha_composite(pg.art, layer)
-    pg.block(["bank_index", "preset"], rect=(x0 - 4, 10, x1 + 4, 70))
+    pg.block(["bank_index", "preset"], rect=(x0 - 10, 4, x1 + 10, 76))
     keyboard(pg)
     return pg
 
@@ -406,7 +413,6 @@ KB_ROWS = [("1234567890", ["kb_bksp"]), ("QWERTYUIOP", []), ("ASDFGHJKL-", []), 
 def keyboard(pg):
     """The naming keyboard for +FAV (Profit-5's): a full-page panel, the name being typed with the maximum length at its right,
     42 keys; shown while kb_open = 1, over everything else on the page (it is added last)."""
-    ind = ["IndexedEnabling/1/2/Parameter %d" % PI("kb_open")]
     panel = A.panel()
     d = ImageDraw.Draw(panel)
     d.rounded_rectangle((20, 8, 1260, 620), 14, fill=A.FRAME + (255,))
@@ -417,16 +423,16 @@ def keyboard(pg):
     mx = A.text_img("MAX %d CHARACTERS" % MAX_CHARS, 15, (255, 150, 140))
     panel.alpha_composite(mx, (1226 - mx.width, 52 - mx.height // 2))
     pg.overlay.append(entry("kb panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save(panel.convert("RGB"), "kb_panel.png")},
-                            "0 0 1280 628", ind=ind))
+                            "0 0 1280 628"))
     pg.overlay.append(entry("kb name", "Label", {"version": 1, "textStyle": text_style(44, hexcol(A.LCD_INK), "left verticallyCentred", "Bold"),
-                                                 "type": "Value", "handleName": "Data"}, "306 26 %d 52" % (1220 - 306 - mx.width - 20), P("fav_name"), ind=ind))
+                                                 "type": "Value", "handleName": "Data"}, "306 26 %d 52" % (1220 - 306 - mx.width - 20), P("fav_name")))
     kw, kh, gap, x0, y0 = 98, 84, 8, 64, 100
 
     def kbkey(k, cap, x, y, w):
         on = save(A.key_cap(w, kh, cap, True), "kb_%s_%d_on.png" % (k, w))
         off = save(A.key_cap(w, kh, cap, False), "kb_%s_%d_off.png" % (k, w))
         pg.overlay.append(entry(k, "Button", {"version": 2, "onImage": on, "offImage": off, "buttonId": 1, "numButtonsInGroup": 1,
-                                              "handleName": "Data", "gestureBehaviour": GESTURE}, "%d %d %d %d" % (x, y, w, kh), remap=P(k), ind=ind))
+                                              "handleName": "Data", "gestureBehaviour": GESTURE}, "%d %d %d %d" % (x, y, w, kh), remap=P(k)))
     for r, (chars, extra) in enumerate(KB_ROWS):
         y = y0 + r * (kh + gap)
         x = x0 + r * 30
@@ -537,7 +543,7 @@ def page_morph(fn):
     for i, bl in enumerate(blocks):
         if i and i % 4 == 0:
             pg.subtab()
-        pg.block(bl, pad=1)
+        pg.block(bl, pad=5)
     return pg
 
 
@@ -549,7 +555,7 @@ def qlinks_for(pages):
     for pg in pages:
         for sub, blocks in enumerate(pg.subs):
             q = {"Q-Link %d" % n: -1 for n in range(1, 17)}
-            column = bool(blocks) and all((r[3] - r[1]) > (r[2] - r[0]) for _, r in blocks)
+            column = pg.name == "AMP/MOD" and sub == 1
             for gi, (keys, _) in enumerate(blocks[:4]):
                 for i, key in enumerate(keys[:4]):
                     q["Q-Link %d" % ((13 + gi - 4 * i) if column else (13 - 4 * gi + i))] = PI(key)
@@ -581,16 +587,12 @@ def sample_text(key):
 
 def preview(pages, arts, defs, sub=0, keyboard=False):
     os.makedirs(PREVIEW, exist_ok=True)
-    kb = "IndexedEnabling/1/2/Parameter %d" % PI("kb_open")
     for pg in pages:
         im = Image.open(os.path.join(OUT, arts[pg.name])).convert("RGBA")
         d = ImageDraw.Draw(im)
-        for e in pg.kids + pg.panels + pg.overlay:
+        for e in (pg.overlay if keyboard else pg.kids + pg.panels):
             cd = e["componentData"]
             x, y, w, h = [int(float(v)) for v in e["bounds"]["bounds"].split()]
-            hs = e["bounds"].get("additionalInvalidatingHandles", [])
-            if (kb in hs) != keyboard and (keyboard or kb in hs):
-                continue
             if cd["type"].startswith("nknob"):
                 st = Image.open(os.path.join(OUT, cd["type"] + ".png"))
                 im.alpha_composite(st.crop((0, w * 60, w, w * 61)).convert("RGBA"), (x, y))
@@ -652,7 +654,7 @@ def main():
     missing = sorted(shown - on_q)
     if missing:
         print("knobs on no Q-Link:", ", ".join(missing))
-    defs = definitions()
+    defs = definitions(pages[0].overlay)
     tui = {"pageData": {"version": 1, "componentDefinitions": {"version": 2, "importFiles": [], "localComponentDefinitions": defs},
                         "replacementStrings": [], "info": {"version": 1, "type": "CompleteDescription"}, "tabs": tabs}}
     open(os.path.join(OUT, "TUI.json"), "w").write(dump(tui) + "\n")
