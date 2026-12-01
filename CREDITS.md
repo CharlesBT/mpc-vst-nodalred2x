@@ -12,6 +12,8 @@ NodalRed2x for MPC stands on the work of others. Each licence applies to its own
   filmstrip and the panel look (`skin/n2xTrancy/`), and gearmulator's Nord Lead 2x parameter table (`skin/parameterDescriptions_n2x.json`).
 - **Liberation Sans** (Red Hat / Google, **SIL OFL 1.1**) for the page text and live text (`vst/fonts/`).
 - **[mpc-vst-plugins](https://github.com/open-mpc/mpc-vst-plugins)**: the plugin wrapper (`wrapper/vst2_wrap.c`), `fast_cores.h` and the skin tools.
+- **[MPC Plugin Builder SDK](https://github.com/inmusic-software/mpc-plugin-builder-sdk)** by inMusic, **MIT**. See
+  `vendor/mpc-plugin-builder-sdk/LICENSE` for the bundled framework and tools.
 
 NodalRed2x for MPC is an independent project, not affiliated with or endorsed by Clavia or Nord Keyboards. "Nord Lead" is the name of the instrument it emulates.
 No ROM is included, and none may be shared.

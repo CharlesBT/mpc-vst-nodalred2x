@@ -135,5 +135,6 @@ out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kCycleFirst = %d, kCycleCount = %d;   // <choice>_next: the next option of g_cycleTarget[k]" % (LOCK.index(CYCLE[0] + "_next"), len(CYCLE)),
         "static const int g_cycleTarget[] = {%s};" % ", ".join(str(idx[k]) for k in CYCLE),
         ""]
-open(os.path.join(ROOT, "src", "params_gen.h"), "w").write("\n".join(out))
+with open(os.path.join(ROOT, "src", "params_gen.h"), "w", encoding="utf-8", newline="\n") as header:
+    header.write("\n".join(out))
 print("src/params_gen.h: %d params (%d engine, ui_open, %d reserved, %d appended)" % (len(LOCK), len(P), len(popups) - 1, len(APPENDED)))
