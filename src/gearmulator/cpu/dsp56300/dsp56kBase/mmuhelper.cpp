@@ -236,8 +236,11 @@ namespace dsp56k
 	{
 		static std::atomic<uint32_t> g_uid{0};
 
+		// The name is system-wide: 'this' separates instances within a process, the pid separates processes
+		// that have an instance at the same address (always the case without ASLR, i.e. under a debugger).
+		// Hex and a short prefix: macOS limits the name to 31 characters (PSHMNAMLEN), longer ones fail with ENAMETOOLONG
 		std::stringstream name;
-		name << "dsp56300_" << getpid() << '_' << reinterpret_cast<uintptr_t>(this)
+		name << "dsp_" << std::hex << getpid() << '_' << reinterpret_cast<uintptr_t>(this)
 			<< '_' << g_uid.fetch_add(1, std::memory_order_relaxed);
 		const std::string na(name.str());
 
@@ -300,7 +303,7 @@ namespace dsp56k
 			LOG("MmuHelper: Failed to unmap memory, pointer not found");
 			return false;
 		}
-		// Keep ownership of the address until it is remapped or released.
+		// Replace the view with a reservation so a concurrent JIT mapping cannot take the address.
 		const auto res = mmap(_addr, it->second, PROT_NONE,
 			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, InvalidHandle, 0) == _addr;
 		if (!res)
