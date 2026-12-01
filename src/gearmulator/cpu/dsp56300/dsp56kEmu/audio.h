@@ -263,7 +263,13 @@ namespace dsp56k
 		auto& getAudioOutputs() { return m_audioOutputs; }
 
 	public:
+#ifdef DSP56K_AUDIO_RING_FRAMES
+		static constexpr uint32_t RingBufferSize = DSP56K_AUDIO_RING_FRAMES;
+		static_assert(RingBufferSize >= 128 && (RingBufferSize & (RingBufferSize - 1)) == 0,
+			"DSP audio queue capacity must be a power of two and at least 128 frames");
+#else
 		static constexpr uint32_t RingBufferSize = 8192 * 4;
+#endif
 
 	protected:
 		void readRXimpl(RxFrame& _values);

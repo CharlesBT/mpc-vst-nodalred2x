@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <strings.h>
 #include <exception>
+#include <linux/futex.h>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -60,19 +61,12 @@ constexpr int kNumBytes = 66;                    // parameter bytes of a single
 constexpr int kFavSlots = 64;
 constexpr int kMaxBanks = 64;
 constexpr size_t kRomSize = 524288;
+static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free,
+              "Linux futexes require a lock-free 32-bit word");
+static_assert(kTargetFill <= kBoostFill && kBoostFill + kBlock <= kRingFrames,
+              "A refill must fit below either watermark");
 
 using Patch = std::array<uint8_t, kNumBytes>;
-
-FILE *g_log = nullptr;
-void xlog(const char *fmt, ...) {
-    if (!g_log) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
-}
 
 long long mono_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -138,14 +132,42 @@ struct Bank { std::string name; std::vector<Sound> sounds; };
 
 struct Inst {
     std::string dir;
+    std::unique_ptr<FILE, decltype(&fclose)> log{nullptr, &fclose};
     std::thread th;
     std::atomic<bool> stop{false}, ready{false}, failed{false};
 
     std::vector<float> ring = std::vector<float>(kRingFrames * 2);     // float: a loud sound may pass full scale (no clipping here)
     std::atomic<uint32_t> wr{0}, rd{0};
+    std::atomic<uint32_t> refill_waiting{0};
     std::atomic<uint32_t> underruns{0};
     std::atomic<uint32_t> ring_min{0xffffffffu}, burst_max{0};
     std::atomic<int> emu_cpu{0};
+
+    void wake_refill() {
+        if (refill_waiting.exchange(0, std::memory_order_acq_rel))
+            syscall(SYS_futex, &refill_waiting, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+
+    void wait_for_refill(uint32_t write, uint32_t target) {
+        // Arm before checking again. A consumer that already signalled publishes its
+        // read position through the exchange; a later signal clears the futex word.
+        refill_waiting.exchange(1, std::memory_order_acq_rel);
+        const uint32_t fill = write - rd.load(std::memory_order_acquire);
+        if (!stop.load(std::memory_order_acquire) && fill >= target)
+            syscall(SYS_futex, &refill_waiting, FUTEX_WAIT_PRIVATE, 1, nullptr, nullptr, 0);
+        refill_waiting.exchange(0, std::memory_order_acq_rel);
+    }
+
+    void xlog(const char *fmt, ...) const {
+        FILE *file = log.get();
+        if (!file) return;
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(file, fmt, ap);
+        va_end(ap);
+        fputc('\n', file);
+        fflush(file);
+    }
 
     std::mutex qm;
     std::vector<Cmd> q;
@@ -284,14 +306,14 @@ void scan_banks(Inst *in) {
     std::sort(files.begin(), files.end());
     for (const auto &n : files) {
         synthLib::SysexBufferList msgs;
-        if (!synthLib::MidiToSysex::extractSysexFromFile(msgs, dir + "/" + n)) { xlog("[banks] %s: no sysex", n.c_str()); continue; }
+        if (!synthLib::MidiToSysex::extractSysexFromFile(msgs, dir + "/" + n)) { in->xlog("[banks] %s: no sysex", n.c_str()); continue; }
         std::vector<Sound> singles;
         for (auto &m : msgs) {
             Sound s;
             std::string nm;
             if (parse_single(std::vector<uint8_t>(m.begin(), m.end()), s.p, nm)) { s.name = nm; singles.push_back(s); }
         }
-        xlog("[banks] %s: %zu messages, %zu singles", n.c_str(), msgs.size(), singles.size());
+        in->xlog("[banks] %s: %zu messages, %zu singles", n.c_str(), msgs.size(), singles.size());
         if (singles.empty()) continue;
         std::string stem = n.substr(0, n.size() - 4);
         /* names: the dumps carry none, so an optional "<file>.txt" beside the bank gives one per line, sound 1 first
@@ -314,7 +336,7 @@ void scan_banks(Inst *in) {
             in->banks.push_back(std::move(b));
         }
     }
-    xlog("[banks] %zu banks", in->banks.size());
+    in->xlog("[banks] %zu banks", in->banks.size());
 }
 
 /* ---- MIDI building */
@@ -389,7 +411,7 @@ std::vector<uint8_t> find_rom(const std::string &dir, std::string &name) {
 
 /* the device's threads, each on a core of its own (threads that hand work to each other must not queue behind one another):
  * DSP A, DSP B and the 68331 on the first three fast cores, our own emulator thread beside the lightest of them. NR_NOSPREAD=1 skips it. */
-void spread_threads() {
+void spread_threads(const Inst& in) {
     const auto fast = fastcores::usable();
     if (fast.size() < 3 || getenv("NR_NOSPREAD")) return;
     DIR *d = opendir("/proc/self/task");
@@ -411,7 +433,7 @@ void spread_threads() {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(core, &set);
-        if (sched_setaffinity((pid_t)atoi(e->d_name), sizeof set, &set) == 0) xlog("[emu] %s -> core %d", comm, core);
+        if (sched_setaffinity((pid_t)atoi(e->d_name), sizeof set, &set) == 0) in.xlog("[emu] %s -> core %d", comm, core);
     }
     closedir(d);
 }
@@ -447,10 +469,10 @@ void emu_main(Inst *in) {
         snprintf(b, sizeof b, "Nord Lead start failed: %.60s", e.what());
         in->set_status(b);
         in->failed = true;
-        xlog("[emu] %s", b);
+        in->xlog("[emu] %s", b);
         return;
     }
-    xlog("[emu] device up in %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    in->xlog("[emu] device up in %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
     std::vector<float> zero(512, 0.0f), spare(512 * 12, 0.0f);
     float outl[512], outr[512];
@@ -549,23 +571,24 @@ void emu_main(Inst *in) {
 
     in->set_status("Warming up...");
     send_all();
-    spread_threads();
+    spread_threads(*in);
     multi_dirty = false;
     for (int i = 0; i < kTargetFill / kBlock + 2 && !in->stop; i++) produce();
     in->ready = true;
     in->set_status("Ready - ROM loaded");
-    xlog("[emu] ready after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    in->xlog("[emu] ready after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
     static const bool bench = getenv("NR_BENCH") != nullptr;
     long long rep_ms = mono_ms();
     long slow_us = 0;
     uint32_t rep_drops = in->underruns.load();
     while (!in->stop) {
-        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire);
-        if (bench) in->rd.store(in->wr.load());
+        const uint32_t write = in->wr.load(std::memory_order_relaxed);
+        const uint32_t fill = write - in->rd.load(std::memory_order_acquire);
+        if (bench) in->rd.store(write);
         const uint32_t target = mono_ms() < boost_until ? (uint32_t)kBoostFill : (uint32_t)kTargetFill;
-        if (!bench && (fill >= target || fill + kBlock > (uint32_t)kRingFrames)) {
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        if (!bench && fill >= target) {
+            in->wait_for_refill(write, target);
             continue;
         }
         const auto c0 = std::chrono::steady_clock::now();
@@ -585,12 +608,12 @@ void emu_main(Inst *in) {
             const long tk = emu_thread_ticks(-1);
             const double dt = std::chrono::duration<double>(now - last_t).count();
             if (dt > 0.1) in->emu_cpu = (int)((tk - last_ticks) / 100.0 / dt * 100.0);
-            if (bench) xlog("[bench] %.2fx real time, emu cpu %d%%", 690.0 * kBlock / kRate / dt, in->emu_cpu.load());
+            if (bench) in->xlog("[bench] %.2fx real time, emu cpu %d%%", 690.0 * kBlock / kRate / dt, in->emu_cpu.load());
             last_ticks = tk;
             last_t = now;
         }
     }
-    xlog("[emu] stopping");
+    in->xlog("[emu] stopping");
     plugin.reset();
     dev.reset();
 }
@@ -704,8 +727,10 @@ std::string sound_name(Inst *in, int b, int p) {
 /* ------------------------------------------------------------------ the engine interface */
 
 void *eng_create(const char *dir) {
-    if (!g_log) g_log = fopen(getenv("NR_LOG") ? getenv("NR_LOG") : "/tmp/nodalred2x.log", "a");
-    Inst *in = new Inst();
+    auto instance = std::make_unique<Inst>();
+    auto *in = instance.get();
+    const char *logPath = getenv("NR_LOG");
+    in->log.reset(fopen(logPath ? logPath : "/tmp/nodalred2x.log", "a"));
     in->dir = dir ? dir : "";
     const Patch def = default_patch();
     for (int i = 0; i < kNumBytes; i++) in->raw[i].store(def[i]);
@@ -717,13 +742,14 @@ void *eng_create(const char *dir) {
     fav_load(in);
     scan_banks(in);
     in->th = std::thread(emu_main, in);
-    return in;
+    return instance.release();
 }
 
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
     in->stop = true;
+    in->wake_refill();
     if (in->th.joinable()) in->th.join();
     delete in;
 }
@@ -998,6 +1024,7 @@ void render_float(Inst *in, float *out, int frames) {
         out[i * 2 + 1] = in->ring[(r & (kRingFrames - 1)) * 2 + 1];
     }
     in->rd.store(r, std::memory_order_release);
+    if (got > 0) in->wake_refill();
     if (got < frames) {
         memset(out + got * 2, 0, (size_t)(frames - got) * 2 * sizeof(float));
         in->underruns.fetch_add(1, std::memory_order_relaxed);

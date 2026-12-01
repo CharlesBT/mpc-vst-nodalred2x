@@ -26,6 +26,10 @@ add_subdirectory(${GM}/cpu/dsp56300/asmjit ${CMAKE_BINARY_DIR}/asmjit)
 add_subdirectory(${GM}/cpu/dsp56300/vtuneSdk ${CMAKE_BINARY_DIR}/vtuneSdk)
 add_subdirectory(${GM}/cpu/dsp56300/dsp56kBase ${CMAKE_BINARY_DIR}/dsp56kBase)
 add_subdirectory(${GM}/cpu/dsp56300/dsp56kEmu ${CMAKE_BINARY_DIR}/dsp56kEmu)
+# N2x drains ESAI output in batches of at most 64 DSP frames. Keep the
+# larger upstream capacity available for memory and audio A/B tests.
+set(NR2X_DSP_AUDIO_RING_FRAMES 4096 CACHE STRING "Capacity of each DSP audio queue")
+target_compile_definitions(dsp56kEmu PUBLIC DSP56K_AUDIO_RING_FRAMES=${NR2X_DSP_AUDIO_RING_FRAMES})
 add_subdirectory(${GM}/framework/baseLib ${CMAKE_BINARY_DIR}/baseLib)
 add_subdirectory(${GM}/3rdparty/libresample ${CMAKE_BINARY_DIR}/libresample)
 add_subdirectory(${GM}/framework/synthLib ${CMAKE_BINARY_DIR}/synthLib)
