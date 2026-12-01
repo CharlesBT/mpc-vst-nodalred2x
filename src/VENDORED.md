@@ -5,4 +5,4 @@
 - The mc68k log macro is disabled unless `MCLOG_ENABLED` is defined. The Gearmulator and DSP base log macros are disabled unless `GM_LOG_ENABLED` is defined. The NodalRed2x firmware logs heavily during I2C and port accesses.
 - `src/dsp/fast_cores.h`: mpc-vst-plugins `wrapper/fast_cores.h`.
 - `dsp56kBase` and `dsp56kEmu` select the constexpr evaluation limit flag by compiler, so Clang can cross-compile the ARM64 engine.
-- On Unix, `MmuHelper` releases the whole DSP reservation even after partial setup, keeps ownership of individual ranges during remapping, and `MemoryBuffer` maps the out-of-range scratch aliases without locking them in RAM.
+- The MPC build configures the DSP audio queues through `NR2X_DSP_AUDIO_RING_FRAMES` (4,096 by default). On Unix, `MmuHelper` releases the whole DSP reservation even after partial setup, keeps ownership of individual ranges during remapping, and `MemoryBuffer` maps the out-of-range scratch aliases without locking them in RAM.
