@@ -340,7 +340,12 @@ void scan_banks(Inst *in) {
 }
 
 /* ---- MIDI building */
-synthLib::SMidiEvent cc_event(int cc, int v) { return synthLib::SMidiEvent(synthLib::MidiEventSource::Host, 0xb0, (uint8_t)cc, (uint8_t)(v & 0x7f)); }
+synthLib::SMidiEvent cc_event(int cc, int v) {
+    // MPC controls edit part A directly, independently of incoming MIDI channel routing.
+    synthLib::SMidiEvent event(synthLib::MidiEventSource::Editor, 0xb0, (uint8_t)cc, (uint8_t)(v & 0x7f));
+    n2x::State::createPartCC(0, event);
+    return event;
+}
 
 synthLib::SMidiEvent single_dump_event(const Patch &p) {
     n2x::State::SingleDump sd;
