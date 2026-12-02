@@ -135,6 +135,10 @@ tests/run.sh                  # offline host test of the native plugin (x86, ASa
 tools/make_tui.py --preview   # the native skin (skins/) and offline previews in docs/skin-preview/
 ./release.sh                  # build and package the same native binary for OpenMPC and VST2 Plugins
 ```
+The native skin uses the original 101-frame knob strips, shared favourite keyboard assets and native fills behind cropped panel artwork. For skin
+comparisons, use `tools/make_tui.py --reference-art` for the original 101-frame skin, or use `--knob-art 33` to change only the strips. Use `--knob-art rotating` to try the SDK's rotating pointer with the compact skin. `NR2X_SKIN_OUT` selects
+the generator's output directory. `tools/stage_sdk.py` accepts the same artwork options when staging an existing ARM64 binary.
+
 `tools/gen_sdk_params.py` keeps the released parameter order (`params.lock`, append only). `src/VENDORED.md` lists the small local patches to
 the vendored gearmulator source. The build validates the ARM64 binary and skin with the SDK validator, and packaging repeats the check
 on the extracted SDK ZIP. The instrument targets standalone 64-bit MPC models. SDK 1.1's MPC Sample support is for effects.

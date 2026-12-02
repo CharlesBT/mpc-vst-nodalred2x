@@ -8,12 +8,14 @@ import subprocess
 import sys
 
 from validate_sdk import ROOT, SDK
+import make_tui
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--beta", action="store_true")
+    make_tui.add_skin_options(parser)
     args = parser.parse_args()
 
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -41,10 +43,8 @@ def main():
     for name in ("LICENSE", "CREDITS.md"):
         shutil.copyfile(ROOT / name, folder / name)
     shutil.copyfile(SDK / "LICENSE", folder / "MPC-Plugin-SDK-LICENSE.txt")
-    import make_tui
-
     make_tui.OUT = str(folder / "Plugin Skins")
-    make_tui.main()
+    make_tui.main(args.knob_art, args.reference_art)
     subprocess.run([sys.executable, str(ROOT / "tools/validate_sdk.py"), str(folder), "--strict"], check=True)
     print(f"Built {folder}")
 
