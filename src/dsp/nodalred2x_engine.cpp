@@ -415,10 +415,11 @@ std::vector<uint8_t> find_rom(const std::string &dir, std::string &name) {
 }
 
 /* the device's threads, each on a core of its own (threads that hand work to each other must not queue behind one another):
- * DSP A, DSP B and the 68331 on the first three fast cores, our own emulator thread beside the lightest of them. NR_NOSPREAD=1 skips it. */
+ * DSP A, DSP B and the 68331 on the first three fast cores, our own emulator thread beside the lightest of them.
+ * Leave scheduling within the inherited worker mask by default. Fixed destinations put every instance's DSPs on the same cores. */
 void spread_threads(const Inst& in) {
     const auto fast = fastcores::usable();
-    if (fast.size() < 3 || getenv("NR_NOSPREAD")) return;
+    if (!getenv("NR_SPREAD") || getenv("NR_NOSPREAD") || fast.size() < 3) return;
     DIR *d = opendir("/proc/self/task");
     if (!d) return;
     while (struct dirent *e = readdir(d)) {
