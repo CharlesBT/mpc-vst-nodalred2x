@@ -1,53 +1,38 @@
-# Reprise des mesures Gearmulator 2.2.28
+# Gearmulator 2.2.28 performance validation
 
-## Comparaisons
+## Comparisons
 
-| Comparaison | Builds Release ARM64 |
-|---|---|
-| Mise à jour du moteur | Gearmulator 2.2.20 (référence `04f49fd`), puis 2.2.28 (`22c5429`), avec 4 096 trames et SDK MPC 1.1 |
-| Capacité des files DSP | 2.2.28 à 4 096, 2 048 et 32 768 trames, avec les mêmes correctifs Linux et la même skin |
-| Affinité des DSP | Même binaire 2.2.28 à 4 096 trames, avec l'affinité actuelle puis `NR_NOSPREAD=1` |
+The ARM64 Release comparison used SDK 1.1. The engine comparison used Gearmulator 2.2.20 at `04f49fd` and 2.2.28 at `22c5429`, both with 4,096-frame queues. The queue comparison held the Linux fixes and skin constant on 2.2.28, using 32,768, 4,096 and 2,048 frames. The 4,096-frame default is the reference for the 2,048-frame candidate. The original affinity experiment used the same 4,096-frame binary with and without `NR_NOSPREAD=1` to test contention from fixed placement of the DSPs and MC68331 on the same three fast cores.
 
-Le défaut à 4 096 trames sert de référence pour le candidat à 2 048. La variante à 32 768 isole l'économie déjà introduite par la réduction des files. `NR_NOSPREAD` évalue la concurrence entre instances, car le réglage actuel place les DSP et le MC68331 de chaque instance sur les mêmes trois cœurs rapides.
+## Local checks
 
-## Vérifications locales
+The Windows x64 probe instantiated two simulated DSPs per instrument, transferred 100,000 frames per exercised queue and repeated creation and destruction of two instances four times. The table shows the last cycle.
 
-La sonde Windows x64 instancie deux DSP simulés par instrument. Elle transfère 100 000 trames par file exercée et répète quatre fois la création et la destruction d'une paire d'instances. Les valeurs ci-dessous proviennent du dernier cycle.
+| Frames per queue | Baseline private memory | One instance | Two instances | After removal | Peak working set |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 892 KiB | 83,508 KiB | 166,116 KiB | 896 KiB | 169,224 KiB |
+| 4,096 | 848 KiB | 11,192 KiB | 21,536 KiB | 852 KiB | 24,940 KiB |
+| 2,048 | 892 KiB | 6,076 KiB | 11,252 KiB | 896 KiB | 14,760 KiB |
 
-| Trames par file | Mémoire privée vide | Une instance | Deux instances | Après retrait | Pic du working set |
-|---|---:|---:|---:|---:|---:|
-| 32 768 | 892 Kio | 83 508 Kio | 166 116 Kio | 896 Kio | 169 224 Kio |
-| 4 096 | 848 Kio | 11 192 Kio | 21 536 Kio | 852 Kio | 24 940 Kio |
-| 2 048 | 892 Kio | 6 076 Kio | 11 252 Kio | 896 Kio | 14 760 Kio |
+The marginal cost of the second instance dropped by 70.57 MiB from 32,768 to 4,096 frames and by another 5.05 MiB at 2,048 frames. All three queue sizes passed ordering and teardown checks. The Windows RingBuffer, semaphore and SharedAudioReducer tests also passed. The memory figures are for the queue probe.
 
-Le coût marginal de la seconde instance baisse de 70,57 Mio de 32 768 à 4 096 trames, puis de 5,05 Mio à 2 048. Les trois tailles passent les vérifications d'ordre et de destruction. Les tests Windows de `RingBuffer`, du sémaphore et de `SharedAudioReducer` passent également. Les chiffres de mémoire portent sur la sonde de files.
+The Gearmulator 2.2.28 SPSC semaphore wakes a waiting consumer once the whole block is available. The reference signalled each missing credit. The Windows microbenchmark observed all 64 credits before return for each of the 4,000 blocks across four passes per version. CPU time varied across runs, so the benchmark did not establish a CPU gain. The local log is `build/gearmulator-perf/semaphore-ab.log`.
 
-Le sémaphore SPSC de Gearmulator 2.2.28 notifie le consommateur en attente une fois le bloc entier disponible. La référence le notifiait à chaque crédit manquant. Dans le microbanc Windows, l'attente se termine après réception des 64 crédits pour chacun des 4 000 blocs et chacun des quatre passages par version. La variation du temps CPU entre passages empêche de conclure sur le gain. Voir `build/gearmulator-perf/semaphore-ab.log`.
+The `test/bench.cpp` bench reports the frame count and hashes the floating-point stereo output. All three capacities built with this bench. Three equal-duration offline renders per capacity with a ROM fixture remain to be compared.
 
-Le banc `test/bench.cpp` donne le nombre de trames et l'empreinte du signal stéréo flottant. Il permet de comparer trois rendus hors ligne de même durée pour chaque capacité avec le ROM en place. Les trois tailles compilent avec ce banc.
+All four ARM64 Release packages passed strict SDK 1.1 validation. The local `run-device.py verify-local` mode checks ELF modules and packages and records hashes in `build/gearmulator-perf/artifacts.sha256`. The two engine builds used modules `0eacc77533076860a2e6c30d8474fc31ad3b7b21113127ae7173a9a44f877dda` (2.2.20) and `8baea13d08d93ecc385a8a670cecbf10f7f7629d48a9c079b2f6135d59d6e25e` (2.2.28, 4,096 frames). The other 2.2.28 modules were `0bf503391eb3e1f85cc1cd284728370d8a4f55dc37e3987602429087edaddc2a` (2,048 frames) and `1e4b74847374d236904c5edc7db9fb7d1c7d6e6a0a28771450b959fda51aec2f` (32,768 frames).
 
-Les quatre paquets Release ARM64 passent la validation stricte du SDK 1.1. Les scripts, binaires et journaux locaux sont dans `build/gearmulator-perf/`. Le mode local `run-device.py verify-local` vérifie les ELF et les paquets, puis écrit les empreintes dans `build/gearmulator-perf/artifacts.sha256`. Les ZIP de référence Gearmulator sont dans `build/gearmulator-update/`.
+## Coverage of the current changes
 
-## Essais MPC à lancer après accord
+The archived packages predate the current editor routing and default-affinity changes. The device identified for the next run is an ARM64 MPC One Gen 2, kernel `6.18.44-imb-2026-08-10-rt6`, system build `20261106132031`. Record the MPC application version, background load, temperature and clock frequencies. Use the same ROM, banks, project and skin throughout.
 
-Le dispositif repéré est un MPC One Gen 2, ARM64, noyau `6.18.44-imb-2026-08-10-rt6`, build système `20261106132031`. Relever la version du logiciel MPC, la charge de fond, la température et les fréquences avant la comparaison. Garder le même ROM, les mêmes banques, le même projet et la même skin pour les comparaisons moteur et files.
-
-| Cas | Essai et critères |
-|---|---|
-| `PERF-01`, `PERF-02` | Banc autonome Release à 44,1 kHz et 128 trames. Échauffement de 2 s. Comparer repos avec et sans callbacks, accord tenu et changements de presets sur une et deux instances. Alterner l'ordre des builds. Répéter à deux instances avec et sans affinité DSP, puis prolonger la charge à 30 s. Relever CPU en pourcentage d'un cœur, CPU par groupe de threads, p99 et maximum du temps MIDI et rendu dans le pilote, échéance de 2,90 ms, nombre de dropouts par instance, attaque et RMS. Un CPU plus bas avec des trames manquantes ne constitue pas un gain. |
-| `LIF-01`, `LIF-02`, `CNT-01` | En hôte SDK sur l'appareil, mesurer le pic de chargement, l'état avec une puis deux instances après audio audible, la survie d'une instance quand l'autre ferme, le retrait final à chaud et le relevé après 60 s. Relever RSS, PSS, pages verrouillées et hugetlb, threads, descripteurs et mappings du binaire. Vérifier la libération après un chargement sans ROM. Dans l'application, refaire après des démarrages comparables, skin fermée puis ouverte, avec relevé séparé du cache de la skin. |
-| `AUD-01`, `AUD-03`, `AUD-04` | En hôte SDK, jouer la même note avant et après pause et après passage à 48 kHz, vérifier le RMS et les dropouts, puis restaurer l'état. Comparer trois empreintes par capacité sur le rendu direct du moteur à 48 kHz. En cas d'écart, regarder la variation entre deux répétitions du même build puis comparer les formes d'onde et les attaques. |
-| `AUD-05` | Dans l'Arrangeur de l'application MPC, rendre la piste vers une nouvelle piste audio. Avec la source coupée, vérifier le placement, les notes, le niveau stéréo, la durée et la fin du clip. Sauvegarder, rouvrir le projet et vérifier à nouveau la lecture de la piste rendue. |
-| État et compatibilité | Relire un état sauvegardé pendant le test et un projet d'une version antérieure si un exemplaire est disponible. Vérifier le preset, les valeurs éditées, le rappel du son, les Q-Links et la lecture après suppression de l'autre instance. |
-
-Après accord, le banc `run-device.py` peut transférer ses fichiers dans un dossier dédié sous `/tmp` et réutiliser le ROM référencé par l'installation. Les phases `setup`, `cpu`, `affinity`, `regression`, `memory` et `ring` enregistrent leurs journaux localement. Les manipulations dans l'application nécessitent un projet de test et un mode de chargement identifié avant d'essayer les variantes.
-
-## Couverture des changements en cours
-
-Les paquets de la comparaison des files, produits avant les changements d’éditeur et d’affinité par défaut, sont identifiés par le SHA-256 de leur module ARM64. Le module 2.2.28 à 4 096 trames est `8baea13d08d93ecc385a8a670cecbf10f7f7629d48a9c079b2f6135d59d6e25e`, celui à 2 048 trames `0bf503391eb3e1f85cc1cd284728370d8a4f55dc37e3987602429087edaddc2a` et celui à 32 768 trames `1e4b74847374d236904c5edc7db9fb7d1c7d6e6a0a28771450b959fda51aec2f`.
-
-| Cas | Statut | Vérification |
+| Case | Status on current candidate | Procedure |
 | --- | --- | --- |
-| AUD-01 / PAR-02 | Non exécuté sur le candidat | Dans l’hôte, envoyer des notes sur plusieurs canaux, éditer un CC depuis la MPC et vérifier le son et la valeur de la partie A. Les journaux de comparaison de files ne couvrent pas ce correctif. |
-| PERF-01 | Non exécuté sur le candidat | Comparer le masque hérité et `NR_SPREAD=1` avec une et deux instances, mêmes blocs, charge et firmware. Vérifier les décrochages avant de comparer le CPU. |
-| AUD-05 | Non exécuté sur le candidat | Relancer le rendu dans l’Arrangeur et vérifier la piste audio, source coupée, après réouverture. |
+| AUD-01 / PAR-02 | Not run | Send notes on several channels, edit a control from the MPC and verify the resulting sound and value on part A. Check the same note before and after a pause and a switch to 48 kHz. |
+| PERF-01 / PERF-02 | Not run | Alternate builds in the Release harness at 44.1 kHz and 128 frames with a 2 s warmup. Compare the inherited mask and `NR_SPREAD=1` at one and two instances, while idle, holding a chord and changing presets. Repeat under load for 30 s. Record CPU per core and worker group, render p99 and max against the 2.90 ms deadline, dropouts, onset and RMS. |
+| LIF-01 / LIF-02 / CNT-01 | Not run | Record load peak, RSS, PSS, locked pages, hugetlb, threads, descriptors and mappings with one and two audible instances and at removal and 60 s later. Verify surviving playback and cleanup after a missing-ROM load. Repeat on the MPC with the skin closed and open and record graphics cache separately. |
+| AUD-03 / AUD-04 | Not run | Compare the three offline audio hashes at 48 kHz for each ring size. If hashes differ, compare repeatability within the build, then compare waveforms and onsets. |
+| AUD-05 | Not run | Bounce to a separate Arranger audio track. Verify placement, notes, stereo level, duration and tail, then save, reopen and play back with the source muted. |
+| State and compatibility | Not run | Reload a saved state and a representative older project when available. Check the preset, edits, sound, Q-Links and playback after removing the other instance. |
+
+The local bench records logs for the `setup`, `cpu`, `affinity`, `regression`, `memory` and `ring` phases.

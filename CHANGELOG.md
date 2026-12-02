@@ -8,9 +8,9 @@
 
 ### Fixes
 
-- Route MPC editor control changes directly to synth part A, independently of incoming MIDI channel routing. [Engine test scope](docs/GEARMULATOR_PERF.md#couverture-des-changements-en-cours)
+- Route MPC editor control changes directly to synth part A, independently of incoming MIDI channel routing. [Engine test scope](docs/GEARMULATOR_PERF.md#coverage-of-the-current-changes)
 
 ### Optimizations
 
-- Let the host's inherited worker mask schedule the DSP and MC68331 threads by default. Set `NR_SPREAD=1` to opt back into fixed placement. [Engine test scope](docs/GEARMULATOR_PERF.md#couverture-des-changements-en-cours)
+- Let the host's inherited worker mask schedule the DSP and MC68331 threads by default. Set `NR_SPREAD=1` to opt back into fixed placement. [Engine test scope](docs/GEARMULATOR_PERF.md#coverage-of-the-current-changes)
 - Reuse favourite-keyboard assets and crop panel artwork around native fills while retaining the original 101-frame knobs by default. [Skin validation](docs/tests/2026-12-02-skin.md)
