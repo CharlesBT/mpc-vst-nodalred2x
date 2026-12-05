@@ -490,8 +490,6 @@ void emu_main(Inst *in) {
     outputs[1] = outr;
 
     bool dirty[kNumBytes] = {}, dump_dirty = false, multi_dirty = true;
-    long last_ticks = 0;
-    auto last_t = std::chrono::steady_clock::now();
     uint32_t block_no = 0;
     long long boost_until = 0;
 
@@ -585,6 +583,9 @@ void emu_main(Inst *in) {
     in->xlog("[emu] ready after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
     static const bool bench = getenv("NR_BENCH") != nullptr;
+    const long ticksPerSecond = sysconf(_SC_CLK_TCK);
+    long last_ticks = emu_thread_ticks(-1);
+    auto last_t = std::chrono::steady_clock::now();
     long long rep_ms = mono_ms();
     long slow_us = 0;
     uint32_t rep_drops = in->underruns.load();
@@ -613,7 +614,11 @@ void emu_main(Inst *in) {
             const auto now = std::chrono::steady_clock::now();
             const long tk = emu_thread_ticks(-1);
             const double dt = std::chrono::duration<double>(now - last_t).count();
-            if (dt > 0.1) in->emu_cpu = (int)((tk - last_ticks) / 100.0 / dt * 100.0);
+            if (dt > 0.1 && ticksPerSecond > 0) {
+                // Removing a worker also removes its cumulative ticks from the process sum.
+                const long elapsedTicks = std::max(0L, tk - last_ticks);
+                in->emu_cpu = static_cast<int>(100.0 * elapsedTicks / ticksPerSecond / dt);
+            }
             if (bench) in->xlog("[bench] %.2fx real time, emu cpu %d%%", 690.0 * kBlock / kRate / dt, in->emu_cpu.load());
             last_ticks = tk;
             last_t = now;
