@@ -62,7 +62,7 @@ extern "C" {
 #endif
 #define NR2X_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands NR2X_UID before MPC_FOURCC counts its arguments
 #ifndef NR2X_VERSION
-#define NR2X_VERSION 200
+#define NR2X_VERSION 300
 #endif
 
 namespace {

@@ -219,7 +219,7 @@ int main(int argc, char** argv)
     CHECK(!std::strcmp(name, NR2X_EXPECT_NAME), "name \"%s\"", name);
     CHECK(a->numParams == kNumParams && a->numParams == 209 && idx("init_sound") == 207 && idx("pad_fav_bank") == 208,
           "209 parameters, with INIT and Pad Favourites appended (%d)", a->numParams);
-    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 200, "version 200 (0.2.0)");
+    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 300, "version 300 (0.3.0)");
     {
         int bad = 0, i = 0;
         FILE* f = std::fopen("params.lock", "r");
