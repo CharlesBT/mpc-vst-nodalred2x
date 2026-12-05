@@ -140,8 +140,9 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x4e6f6452, "uid NodR (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, NR2X_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == kNumParams && a->numParams == 207, "207 params: 0.1.0's 149 + RANDOM, the naming keyboard, 13 cycle keys (%d)", a->numParams);
-    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 200, "version 200 (0.2.0)");
+    CHECK(a->numParams == kNumParams && a->numParams == 209 && idx("init_sound") == 207 && idx("pad_fav_bank") == 208,
+          "209 parameters, with INIT and Pad Favourites appended (%d)", a->numParams);
+    CHECK(a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0) == 300, "version 300 (0.3.0)");
     {
         int bad = 0, i = 0;
         FILE* f = std::fopen("params.lock", "r");
@@ -151,11 +152,11 @@ int main(int argc, char** argv)
             line[std::strcspn(line, "\r\n")] = 0;
             if (!line[0]) continue;
             const bool slot = i >= kNumEngineParams && i < kNumEngineParams + kNumPopups;
-            if (slot ? !std::strstr(line, "__open") : std::strcmp(line, g_pspecs[i].key) != 0) bad++;
+            if (i >= kNumParams || (slot ? !std::strstr(line, "__open") : std::strcmp(line, g_pspecs[i].key) != 0)) bad++;
             i++;
         }
         if (f) std::fclose(f);
-        CHECK(f && bad == 0 && i == 207, "order = params.lock (%d keys, %d differ)", i, bad);
+        CHECK(f && bad == 0 && i == kNumParams, "order = params.lock (%d keys, %d differ)", i, bad);
         CHECK(!std::strcmp(g_pspecs[149].key, "random_patch"), "149 = random_patch (appended)");
         CHECK(!std::strcmp(g_pspecs[0].key, "bank_index") && !std::strcmp(g_pspecs[136].key, "ui_open"), "0 = bank_index, 136 = ui_open");
     }
@@ -353,6 +354,17 @@ int main(int argc, char** argv)
             CHECK((int)t.size() == kFavNameMax + 1 || (int)t.size() <= kFavNameMax + 1, "the name stops at %d characters (\"%s\")", kFavNameMax, t.c_str());
             key(a, idx("kb_cancel"));
         }
+        a->setParameter(a, CUT, norm(CUT, 77));
+        settle(a, 100);
+        CHECK(engi(a, "Cutoff") == 77, "editing the recalled favourite changes the cutoff");
+        tap(a, idx("init_patch"), 200);
+        CHECK(engi(a, "Cutoff") == 21, "RELOAD restores the saved favourite's cutoff");
+        tap(a, SAVE, 100);
+        key(a, idx("kb_z"));
+        key(a, idx("kb_save"));
+        settle(a, 120);
+        CHECK(engi(a, "fav_count") == 1 && progName(a, 0) == "1 " + eng(a, "fav_name:0") &&
+              progName(a, 0) != "1 My Pad", "saving the same sound renames its slot immediately");
         tap(a, DEL);
         CHECK(engi(a, "fav_count") == 0 && progName(a, 0) == "1 --", "-FAV: program 1 = \"%s\"", progName(a, 0).c_str());
     }

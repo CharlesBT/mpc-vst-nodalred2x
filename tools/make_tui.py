@@ -391,8 +391,9 @@ def page_main(fn):
     display_row(pg, 168, 148, 192, [(560, "loading_status", None, None)], 24)
     display_row(pg, 168, 192, 236, [(560, "engine_stats", None, None)], 24)
     pg.knob("bend_range", 680, 204, "BEND RANGE", navy=True)
-    for i, (k, cap) in enumerate(FAV_KEYS):
-        pg.key(k, 80 + i * 150, 318, cap, w=138, h=40)
+    main_keys = (*FAV_KEYS[:1], ("init_sound", "INIT"), *FAV_KEYS[1:])
+    for i, (k, cap) in enumerate(main_keys):
+        pg.key(k, 72 + i * 128, 318, cap, w=116, h=40)
     pg.kids.append(label("168 238 392 22", "fav_text", 16, hexcol(A.INK_ON_NAVY)))
     # the performance row: every column centred on the same line in the space under the keys (y 344 .. 612)
     yc = 478
@@ -465,7 +466,15 @@ def page_banks(fn):
     for i in range(10):
         tile("bank_slot_%d" % (i + 1), 22, ty0 + pitch * i, 282, th)
     pg.section(326, 82, 1270, 620, "programs")
-    pg.kids.append(label("500 84 300 26", "fav_text", 18, hexcol(A.TITLE), "left verticallyCentred", "Bold"))
+    pg.kids.append(label("500 84 202 26", "fav_text", 18, hexcol(A.TITLE), "left verticallyCentred", "Bold"))
+    ImageDraw.Draw(pg.art).text((860, 73), "PAD FAVOURITES", font=A.F(14), fill=A.TITLE, anchor="mt")
+    labels = ("OFF", "1-16", "17-32", "33-48", "49-64")
+    for i, caption in enumerate(labels):
+        x, w, h = 713 + i * 58, 55, 33
+        tag = f"pad_fav_bank_{i}"
+        on = save(A.key_button(w, h, caption, True, dark=True), tag + "_on.png")
+        off = save(A.key_button(w, h, caption, False, dark=True), tag + "_off.png")
+        button(pg.kids, "pad_fav_bank", f"{x} 89 {w} {h}", on, off, i, len(labels), tag)
     for c in range(3):
         for r in range(10):
             tile("patch_slot_%d" % (c * 10 + r + 1), 338 + c * 310, ty0 + pitch * r, 300, th)

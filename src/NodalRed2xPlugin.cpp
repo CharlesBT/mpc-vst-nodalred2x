@@ -28,6 +28,7 @@
 // still read (effSetChunk is wrapped below). The last state given is kept and returned from a save until the engine is ready.
 
 #include "mpc_plugin.h"
+#include "pad_favourites.h"
 
 extern "C" {
 #include "engine.h"
@@ -57,7 +58,7 @@ extern "C" void nodalred2x_render_float(void* inst, float* out, int frames);   /
 #endif
 #define NR2X_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands NR2X_UID before MPC_FOURCC counts its arguments
 #ifndef NR2X_VERSION
-#define NR2X_VERSION 200
+#define NR2X_VERSION 300
 #endif
 
 namespace {
@@ -185,7 +186,8 @@ public:
             while (mi < ctx.numMidiEvents && ctx.midi[mi].sampleOffset <= frame)
             {
                 const mpc::MidiEvent& e = ctx.midi[mi++];
-                eng_->midi(inst_, e.data, e.size);
+                const auto pad = padFavourites_.midi(e.data, e.size, !ctx.transport.playing && !loading_.load());
+                if (pad == PadFavourites::MidiResult::Pass) eng_->midi(inst_, e.data, e.size);
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
@@ -203,6 +205,12 @@ public:
     {
         if (index < 0 || index >= kNumParams || !inst_) return;
         if (t_pushing == index) return;          // the host echoing what the worker just told it
+        if (index == kPadFavBank)
+        {
+            if (!loading_.load() && std::isfinite(plain))
+                padFavourites_.setBank(static_cast<int>(std::lround(std::clamp(plain, 0.0f, 4.0f))));
+            return;
+        }
         const PSpec& s = g_pspecs[index];
         if (s.flags & (kUi | kReserved)) return;
         if (index == kFavSave || (s.flags & kLocal)) { if (!loading_.load()) localChanged(index, plain); return; }
@@ -272,7 +280,13 @@ public:
 
     bool formatValue(int index, float plain, std::string& out) override
     {
-        (void)plain;
+        if (index == kPadFavBank)
+        {
+            static const char* const banks[] = {"Off", "1-16", "17-32", "33-48", "49-64"};
+            const float value = std::isfinite(plain) ? std::clamp(plain, 0.0f, 4.0f) : 0.0f;
+            out = banks[static_cast<int>(std::lround(value))];
+            return true;
+        }
         if (index < 0 || index >= kNumParams) return false;
         const PSpec& s = g_pspecs[index];
         char buf[128];
@@ -292,6 +306,9 @@ public:
     void loadExtraState(const uint8_t* data, size_t size) override
     {
         if (!data || !size) return;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's sound wins
         kbOpen_.store(false);
         kbDirty_.store(true);                     // a project saved with the keyboard open restored kb_open = 1: push it closed
@@ -304,6 +321,9 @@ public:
         if (!data || !size) return false;
         const std::string s(data, strnlen(data, size));
         if (!isState(s)) return false;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);
         kbOpen_.store(false);
         kbDirty_.store(true);
@@ -417,19 +437,15 @@ private:
     {
         char buf[64], key[24];
         bool changed = false;
-        const int n = engineGet("fav_count", buf, sizeof buf) ? std::atoi(buf) : 0;
+        const long generation = engineGet("fav_gen", buf, sizeof buf) ? std::strtol(buf, nullptr, 10) : 0;
         for (int i = 0; i < kFavSlots; ++i)
         {
-            std::string nm = "--";
-            if (i < n)
-            {
-                std::snprintf(key, sizeof key, "fav_name:%d", i);
-                if (engineGet(key, buf, sizeof buf) && buf[0]) nm = buf;
-            }
+            std::snprintf(key, sizeof key, "fav_name:%d", i);
+            const std::string nm = engineGet(key, buf, sizeof buf) && buf[0] ? buf : "--";
             const std::string full = std::to_string(i + 1) + " " + nm;
             if (programs_[(size_t)i].name != full) { programs_[(size_t)i].name = full; changed = true; }
         }
-        favCount_ = n;
+        favGen_ = generation;
         return changed;
     }
 
@@ -456,6 +472,16 @@ private:
     void tickOnce(bool force)
     {
         if (!inst_) return;
+        if (padFavourites_.pending())
+        {
+            std::lock_guard<std::mutex> padLock(padRecallMu_);
+            if (const int slot = padFavourites_.take(); slot >= 0 && !loading_.load() && engineReady())
+            {
+                char value[8];
+                std::snprintf(value, sizeof value, "%d", slot);
+                engineSet("pad_favourite", value);
+            }
+        }
         const long long now = nowMs();
         ++tick_;
         const long long p0 = pend0At_.load();
@@ -492,8 +518,8 @@ private:
         }
         {
             char b[16];
-            const int n = engineGet("fav_count", b, sizeof b) ? std::atoi(b) : 0;
-            if (n != favCount_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
+            const long generation = engineGet("fav_gen", b, sizeof b) ? std::strtol(b, nullptr, 10) : 0;
+            if (generation != favGen_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
         }
         if (kbDirty_.exchange(false))   // the keyboard opened or closed, or the typed name changed
         {
@@ -684,8 +710,10 @@ private:
     std::mutex stateMu_;
     std::string pendingState_;                 // a project's state given before the engine booted
     std::atomic<long long> ignoreProgUntil_{0};
+    PadFavourites padFavourites_;
+    std::mutex padRecallMu_; // Serialize pad recall with project restoration.
     int lastProgram_ = 0;   // worker thread
-    int favCount_ = -1;     // worker thread (and the constructor): the engine's favourite count the program names were made from
+    long favGen_ = -1;     // worker thread (and the constructor): the revision used to name the programs
     std::mutex kbMu_;
     std::string kbName_;                       // the name being typed on the keyboard
     bool kbShift_ = false;
