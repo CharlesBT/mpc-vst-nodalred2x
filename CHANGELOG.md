@@ -14,6 +14,7 @@
 
 ### Fixes
 
+- Supply audio on demand for accelerated Arranger bounces and preserve MIDI event positions across host sample rates. [Bounce and playback verification](docs/tests/2026-12-05-nodalred2x-bounce-and-playback.md)
 - Route MPC editor control changes directly to synth part A, independently of incoming MIDI channel routing. [Engine test scope](docs/GEARMULATOR_PERF.md#coverage-of-the-current-changes)
 - Keep the CPU display non-negative when an emulator worker exits. Calculate utilization from the device's actual clock tick rate. [ARM64 follow-up](docs/tests/2026-12-05-arm64-performance.md)
 

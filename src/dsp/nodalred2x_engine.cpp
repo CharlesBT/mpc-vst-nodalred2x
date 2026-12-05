@@ -13,6 +13,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -51,6 +53,7 @@ extern "C" {
 #include "n2xLib/n2xtypes.h"
 
 #include "nodalred2x_params.h"
+#include "nodalred2x_audio.h"
 
 namespace {
 
@@ -128,6 +131,30 @@ struct Cmd {
     Patch patch{};
 };
 
+struct BounceEvent {
+    uint32_t frame;
+    Cmd cmd;
+};
+
+struct BounceTransport {
+    uint32_t frame = 0;
+    double ppq = -1.0, bpm = 0.0;
+    bool playing = false;
+};
+
+struct Bounce {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<bool> active{false}, resetNotes{false}, refillLive{false};
+    bool prepared = false;
+    unsigned generation = 0;
+    uint32_t until = 0, blockStart = 0;
+    double fraction = 0;
+    std::deque<BounceEvent> events;
+    std::deque<BounceTransport> transport;
+    uint32_t late = 0, dropped = 0, missing = 0;
+};
+
 struct Sound { std::string name; Patch p; };
 struct Bank { std::string name; std::vector<Sound> sounds; };
 
@@ -143,6 +170,7 @@ struct Inst {
     std::atomic<uint32_t> underruns{0};
     std::atomic<uint32_t> ring_min{0xffffffffu}, burst_max{0};
     std::atomic<int> emu_cpu{0};
+    Bounce bounce;
 
     void wake_refill() {
         if (refill_waiting.exchange(0, std::memory_order_acq_rel))
@@ -154,7 +182,7 @@ struct Inst {
         // read position through the exchange; a later signal clears the futex word.
         refill_waiting.exchange(1, std::memory_order_acq_rel);
         const uint32_t fill = write - rd.load(std::memory_order_acquire);
-        if (!stop.load(std::memory_order_acquire) && fill >= target)
+        if (!stop.load(std::memory_order_acquire) && !bounce.active.load(std::memory_order_acquire) && fill >= target)
             syscall(SYS_futex, &refill_waiting, FUTEX_WAIT_PRIVATE, 1, nullptr, nullptr, 0);
         refill_waiting.exchange(0, std::memory_order_acq_rel);
     }
@@ -204,7 +232,15 @@ struct Inst {
         { std::lock_guard<std::mutex> l(sm); snprintf(status, sizeof status, "%s", s); }
         bump();
     }
-    void push(Cmd &&c) { std::lock_guard<std::mutex> l(qm); if (q.size() < 4096) q.push_back(std::move(c)); }
+    void push(Cmd &&c, const uint32_t *frame = nullptr) {
+        if (frame) { // Timed commands are published with the bounce mutex held.
+            if (bounce.events.size() < 4096) bounce.events.push_back({*frame, std::move(c)});
+            else ++bounce.dropped;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(qm);
+        if (q.size() < 4096) q.push_back(std::move(c));
+    }
 };
 
 int bank_count(Inst *in) { return (int)in->banks.size(); }
@@ -513,26 +549,44 @@ void emu_main(Inst *in) {
         plugin->addMidiEvent(single_dump_event(p));
     };
 
-    auto produce = [&]() {
+    auto publish_audio = [&]() {
+        const float g = in->gain.load() / 100.0f;
+        uint32_t w = in->wr.load(std::memory_order_relaxed);
+        for (int i = 0; i < kBlock; i++, w++) {
+            in->ring[(w & (kRingFrames - 1)) * 2] = std::max(-8.0f, std::min(8.0f, outl[i] * g));
+            in->ring[(w & (kRingFrames - 1)) * 2 + 1] = std::max(-8.0f, std::min(8.0f, outr[i] * g));
+        }
+        in->wr.store(w, std::memory_order_release);
+    };
+
+    auto produce = [&](bool live = true, const std::vector<BounceEvent>* timed = nullptr,
+                       const BounceTransport* position = nullptr, bool resetNotes = false) {
+        const uint32_t write = in->wr.load(std::memory_order_relaxed);
         std::vector<Cmd> cmds;
         { std::lock_guard<std::mutex> l(in->qm); cmds.swap(in->q); }
         for (auto &c : cmds) if (c.type == C_LOAD) { boost_until = mono_ms() + 400; break; }
-        for (auto &c : cmds) {
+        auto command = [&](const Cmd& c, uint32_t offset) {
             switch (c.type) {
-            case C_MIDI:
-                plugin->addMidiEvent(synthLib::SMidiEvent(synthLib::MidiEventSource::Host, c.m[0], c.m[1], c.m[2]));
+            case C_MIDI: {
+                synthLib::SMidiEvent msg(synthLib::MidiEventSource::Host, c.m[0], c.m[1], c.m[2]);
+                msg.offset = offset;
+                plugin->addMidiEvent(msg);
                 break;
+            }
             case C_PARAM:
                 if (c.a >= 0 && c.a < kNumBytes) dirty[c.a] = true;
                 break;
             case C_MULTI:
                 multi_dirty = true;
                 break;
-            case C_LOAD:
+            case C_LOAD: {
                 memset(dirty, 0, sizeof dirty);
                 dump_dirty = false;
-                plugin->addMidiEvent(single_dump_event(c.patch));
+                auto msg = single_dump_event(c.patch);
+                msg.offset = offset;
+                plugin->addMidiEvent(msg);
                 break;
+            }
             case C_PANIC:
                 for (uint8_t ch = 0; ch < 16; ch++) {
                     plugin->addMidiEvent(synthLib::SMidiEvent(synthLib::MidiEventSource::Host, (uint8_t)(0xb0 | ch), 123, 0));
@@ -540,7 +594,16 @@ void emu_main(Inst *in) {
                 }
                 break;
             }
+        };
+        for (const auto& c : cmds) command(c, 0);
+        if (resetNotes) {
+            plugin->addMidiEvent(cc_event(64, 0));
+            plugin->addMidiEvent(cc_event(123, 0));
+            plugin->addMidiEvent(cc_event(120, 0));
         }
+        if (timed)
+            for (const auto& e : *timed)
+                command(e.cmd, std::max(0, static_cast<int32_t>(e.frame - write)));
         if (multi_dirty) {
             multi_dirty = false;
             send_all();
@@ -565,24 +628,21 @@ void emu_main(Inst *in) {
             plugin->addMidiEvent(single_dump_event(current_patch(in)));
         }
         {
-            const double bpm = in->host_bpm.load(), ppq = in->host_ppq.load();
-            const uint32_t ahead = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_relaxed);
+            const double bpm = position ? position->bpm : in->host_bpm.load();
+            const double ppq = position ? position->ppq : in->host_ppq.load();
+            const auto ahead = position ? static_cast<int32_t>(write - position->frame)
+                : static_cast<int32_t>(write - in->rd.load(std::memory_order_relaxed));
             const bool sync = bpm > 0.0 && ppq >= 0.0 && in->ready;
             const double my_ppq = sync ? ppq + ahead * bpm / 60.0 / kRate : 0.0;
-            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f, (float)my_ppq, sync && in->host_playing.load(), sync);
+            const bool playing = position ? position->playing : in->host_playing.load();
+            plugin->process(inputs, outputs, kBlock, sync ? (float)bpm : 0.0f,
+                live ? static_cast<float>(my_ppq) : my_ppq, sync && playing, sync);
         }
         block_no++;
         std::vector<synthLib::SMidiEvent> midiOut;
         plugin->getMidiOut(midiOut);                         // nothing is read back: the engine holds the sound
 
-        const float g = in->gain.load() / 100.0f;
-        uint32_t w = in->wr.load(std::memory_order_relaxed);
-        for (int i = 0; i < kBlock; i++) {
-            in->ring[(w & (kRingFrames - 1)) * 2] = std::max(-8.0f, std::min(8.0f, outl[i] * g));
-            in->ring[(w & (kRingFrames - 1)) * 2 + 1] = std::max(-8.0f, std::min(8.0f, outr[i] * g));
-            w++;
-        }
-        in->wr.store(w, std::memory_order_release);
+        if (live) publish_audio();
     };
 
     in->set_status("Warming up...");
@@ -601,7 +661,48 @@ void emu_main(Inst *in) {
     long long rep_ms = mono_ms();
     long slow_us = 0;
     uint32_t rep_drops = in->underruns.load();
+    auto& bounce = in->bounce;
+    std::vector<BounceEvent> timed;
+    BounceTransport position;
     while (!in->stop) {
+        if (bounce.active.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(bounce.mutex);
+            if (!bounce.active) continue;
+            const auto generation = bounce.generation;
+            if (!bounce.prepared) {
+                lock.unlock();
+                position = {};
+                // Allow the firmware to finish a pending patch and release live notes before the take's clock.
+                for (int offset = 0; offset < kRate / 10 && !in->stop && bounce.active; offset += kBlock)
+                    produce(false, nullptr, &position, offset == 0);
+                lock.lock();
+                if (!bounce.active || bounce.generation != generation) continue;
+                bounce.prepared = true;
+                bounce.changed.notify_all();
+            }
+            bounce.changed.wait(lock, [&] {
+                return in->stop || !bounce.active || bounce.generation != generation ||
+                    static_cast<int32_t>(bounce.until - in->wr.load(std::memory_order_relaxed)) > 0;
+            });
+            if (in->stop || !bounce.active || bounce.generation != generation) continue;
+            const uint32_t start = in->wr.load(std::memory_order_relaxed);
+            timed.clear();
+            while (!bounce.events.empty() && static_cast<int32_t>(bounce.events.front().frame - start) < kBlock) {
+                if (static_cast<int32_t>(bounce.events.front().frame - start) < 0) ++bounce.late;
+                timed.push_back(std::move(bounce.events.front()));
+                bounce.events.pop_front();
+            }
+            while (!bounce.transport.empty() && static_cast<int32_t>(bounce.transport.front().frame - start) <= 0) {
+                position = bounce.transport.front();
+                bounce.transport.pop_front();
+            }
+            lock.unlock();
+            produce(false, &timed, &position);
+            lock.lock();
+            if (bounce.active && bounce.generation == generation) publish_audio();
+            bounce.changed.notify_all();
+            continue;
+        }
         const uint32_t write = in->wr.load(std::memory_order_relaxed);
         const uint32_t fill = write - in->rd.load(std::memory_order_acquire);
         if (bench) in->rd.store(write);
@@ -611,7 +712,14 @@ void emu_main(Inst *in) {
             continue;
         }
         const auto c0 = std::chrono::steady_clock::now();
-        produce();
+        const bool reset = bounce.resetNotes.load(std::memory_order_relaxed) && bounce.resetNotes.exchange(false);
+        produce(true, nullptr, nullptr, reset);
+        if (bounce.refillLive.load(std::memory_order_relaxed) &&
+            in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire) >= kTargetFill) {
+            std::lock_guard<std::mutex> lock(bounce.mutex);
+            bounce.refillLive.store(false, std::memory_order_relaxed);
+            bounce.changed.notify_all();
+        }
         const long us = (long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - c0).count();
         if (us > slow_us) slow_us = us;
         if (mono_ms() - rep_ms >= 5000) {           // one line per 5 s into journalctl -u acvs when dropouts rise (EMULATOR_PORTS.md section 4)
@@ -761,12 +869,12 @@ void fav_delete(Inst *in) {
     in->fav_current = -1;
 }
 
-void load_patch(Inst *in, const Patch &p, int bank, int prog) {
+void load_patch(Inst *in, const Patch &p, int bank, int prog, const uint32_t *frame = nullptr) {
     apply_loaded(in, p, bank, prog);
     Cmd c;
     c.type = C_LOAD;
     c.patch = p;
-    in->push(std::move(c));
+    in->push(std::move(c), frame);
     in->load_gen++;
 }
 
@@ -810,13 +918,17 @@ void *eng_create(const char *dir) {
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
-    in->stop = true;
+    {
+        std::lock_guard<std::mutex> lock(in->bounce.mutex);
+        in->stop = true;
+        in->bounce.changed.notify_all();
+    }
     in->wake_refill();
     if (in->th.joinable()) in->th.join();
     delete in;
 }
 
-void select_sound(Inst *in, int bank, int prog) {
+void select_sound(Inst *in, int bank, int prog, const uint32_t *frame = nullptr) {
     if (in->failed) { bank = clampi(bank, 0, kMaxBanks - 1); prog = clampi(prog, 0, 127); }       // no ROM: keep what was asked
     else {
         bank = clampi(bank, 0, bank_count(in) - 1);
@@ -826,12 +938,11 @@ void select_sound(Inst *in, int bank, int prog) {
     in->bank = bank;
     in->preset = prog;
     in->page = prog / NR_PATCH_TILES;
-    if (bank_size(in, bank) > 0) load_patch(in, in->banks[bank].sounds[prog].p, bank, prog);
+    if (bank_size(in, bank) > 0) load_patch(in, in->banks[bank].sounds[prog].p, bank, prog, frame);
     in->bump();
 }
 
-void eng_midi(void *p, const uint8_t *msg, int len) {
-    Inst *in = (Inst *)p;
+void queue_midi(Inst *in, const uint8_t *msg, int len, const uint32_t *frame) {
     if (!in || len < 1 || len > 3 || msg[0] < 0x80 || msg[0] >= 0xf0) return;
     const uint8_t st = msg[0] & 0xf0;
     if (st == 0xc0 && len >= 2) {
@@ -842,7 +953,7 @@ void eng_midi(void *p, const uint8_t *msg, int len) {
                 int expected = pending;
                 in->next_midi_bank.compare_exchange_strong(expected, -1);
             }
-            select_sound(in, bank, msg[1]);
+            select_sound(in, bank, msg[1], frame);
         }
         return;
     }
@@ -855,7 +966,11 @@ void eng_midi(void *p, const uint8_t *msg, int len) {
     c.m[0] = st;                                // part A listens on channel 1
     c.m[1] = len > 1 ? msg[1] : 0;
     c.m[2] = len > 2 ? msg[2] : 0;
-    in->push(std::move(c));
+    in->push(std::move(c), frame);
+}
+
+void eng_midi(void *p, const uint8_t *msg, int len) {
+    queue_midi(static_cast<Inst*>(p), msg, len, nullptr);
 }
 
 int slot_key(const char *key, const char *prefix, int max, bool *on) {
@@ -1146,3 +1261,105 @@ const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get
 
 extern "C" const mpc_engine_t *mpc_engine(void) { return &engine; }
 extern "C" void nodalred2x_render_float(void *p, float *out, int frames) { render_float((Inst *)p, out, frames); }
+
+extern "C" bool nodalred2x_begin_bounce(void* p) {
+    auto* in = static_cast<Inst*>(p);
+    if (!in->ready.load(std::memory_order_acquire)) return false;
+    auto& bounce = in->bounce;
+    std::unique_lock<std::mutex> lock(bounce.mutex);
+    const auto generation = ++bounce.generation;
+    bounce.prepared = false;
+    bounce.late = bounce.dropped = bounce.missing = 0;
+    bounce.events.clear();
+    bounce.transport.clear();
+    bounce.until = in->wr.load(std::memory_order_relaxed);
+    bounce.active.store(true, std::memory_order_release);
+    in->wake_refill();
+    bounce.changed.notify_all();
+    const bool ready = bounce.changed.wait_for(lock, std::chrono::seconds(2), [&] {
+        return in->stop || !bounce.active || bounce.generation != generation || bounce.prepared;
+    }) && bounce.active && bounce.generation == generation && bounce.prepared && !in->stop;
+    if (ready) {
+        bounce.until = in->wr.load(std::memory_order_acquire);
+        in->rd.store(bounce.until, std::memory_order_release);
+    }
+    return ready;
+}
+
+extern "C" bool nodalred2x_end_bounce(void* p, bool refillLive) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    if (!bounce.active.load(std::memory_order_acquire)) return true;
+    std::unique_lock<std::mutex> lock(bounce.mutex, std::defer_lock);
+    if (refillLive) lock.lock();
+    else if (!lock.try_lock()) return false;
+    if (!bounce.active) return true;
+    bounce.events.clear();
+    bounce.transport.clear();
+    in->next_midi_bank.store(-1);
+    eng_song_pos(in, -1.0, 0.0, 0, 0);
+    in->rd.store(in->wr.load(std::memory_order_acquire), std::memory_order_release);
+    bounce.resetNotes.store(true, std::memory_order_relaxed);
+    bounce.refillLive.store(refillLive, std::memory_order_relaxed);
+    bounce.active.store(false, std::memory_order_release);
+    bounce.changed.notify_all();
+    in->wake_refill();
+#ifdef NR2X_HOST_TRACE
+    if (refillLive)
+        std::fprintf(stderr, "NR2X bounce %p late=%u dropped=%u missing=%u\n",
+            p, bounce.late, bounce.dropped, bounce.missing);
+#endif
+    if (refillLive) {
+        bounce.changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
+            return !bounce.refillLive || in->stop;
+        });
+        bounce.refillLive.store(false, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+extern "C" void nodalred2x_bounce_transport(void* p, double offset, double ppq, double bpm, bool playing) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::lock_guard<std::mutex> lock(bounce.mutex);
+    if (!bounce.active) return;
+    const auto whole = static_cast<int32_t>(std::floor(offset));
+    // Leave room for the previous production block and source interpolation to have read ahead.
+    bounce.blockStart = in->rd.load(std::memory_order_relaxed) + kTargetFill + whole;
+    bounce.fraction = offset - whole;
+    if (bounce.transport.size() < 4096)
+        bounce.transport.push_back({bounce.blockStart, ppq, bpm, playing});
+}
+
+extern "C" void nodalred2x_bounce_midi(void* p, const uint8_t* data, int size, double offset) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::lock_guard<std::mutex> lock(bounce.mutex);
+    if (!bounce.active) return;
+    const uint32_t frame = bounce.blockStart + static_cast<uint32_t>(std::llround(bounce.fraction + offset));
+    queue_midi(in, data, size, &frame);
+}
+
+extern "C" bool nodalred2x_render_bounce(void* p, float* out, int frames) {
+    auto* in = static_cast<Inst*>(p);
+    auto& bounce = in->bounce;
+    std::unique_lock<std::mutex> lock(bounce.mutex);
+    const auto generation = bounce.generation;
+    bounce.until = in->rd.load(std::memory_order_relaxed) + frames;
+    bounce.changed.notify_all();
+    const bool ready = bounce.changed.wait_for(lock, std::chrono::seconds(1), [&] {
+        return in->stop || !bounce.active || bounce.generation != generation ||
+            static_cast<int32_t>(in->wr.load(std::memory_order_acquire) - bounce.until) >= 0;
+    }) && bounce.active && bounce.generation == generation && !in->stop;
+    if (ready) render_float(in, out, frames);
+    else {
+        bounce.missing += frames;
+        std::fill_n(out, frames * 2, 0.0f);
+    }
+    return ready;
+}
+#ifdef NR2X_HOST_TRACE
+extern "C" unsigned nodalred2x_underruns(void* p) {
+    return static_cast<Inst*>(p)->underruns.load(std::memory_order_relaxed);
+}
+#endif
