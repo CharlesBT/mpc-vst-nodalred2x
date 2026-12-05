@@ -35,6 +35,8 @@ CYCLE = [k[:-len("__open")] for k in LOCK if k.endswith("__open")]
 _names = {p["key"]: p["name"] for p in P}
 APPENDED += [(k + "_next", "Next " + _names[k], 0, 1, 0, 1 | 4096 | 512) for k in CYCLE]
 
+APPENDED.append(("init_sound", "INIT", 0, 1, 0, 1 | 512))
+
 keys = [p["key"] for p in P]
 popups = [k[:-len("__open")] for k in LOCK[len(keys):len(keys) + NPOP]]
 expect = keys + [k + "__open" for k in popups] + [a[0] for a in APPENDED]

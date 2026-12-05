@@ -391,8 +391,9 @@ def page_main(fn):
     display_row(pg, 168, 148, 192, [(560, "loading_status", None, None)], 24)
     display_row(pg, 168, 192, 236, [(560, "engine_stats", None, None)], 24)
     pg.knob("bend_range", 680, 204, "BEND RANGE", navy=True)
-    for i, (k, cap) in enumerate(FAV_KEYS):
-        pg.key(k, 80 + i * 150, 318, cap, w=138, h=40)
+    main_keys = (*FAV_KEYS[:1], ("init_sound", "INIT"), *FAV_KEYS[1:])
+    for i, (k, cap) in enumerate(main_keys):
+        pg.key(k, 72 + i * 128, 318, cap, w=116, h=40)
     pg.kids.append(label("168 238 392 22", "fav_text", 16, hexcol(A.INK_ON_NAVY)))
     # the performance row: every column centred on the same line in the space under the keys (y 344 .. 612)
     yc = 478
