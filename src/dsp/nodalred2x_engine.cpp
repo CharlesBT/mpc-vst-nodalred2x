@@ -770,9 +770,10 @@ void load_patch(Inst *in, const Patch &p, int bank, int prog) {
     in->load_gen++;
 }
 
-void fav_pick(Inst *in, int idx) {
+void fav_pick(Inst *in, int idx, bool occupiedOnly = false) {
     std::lock_guard<std::mutex> l(in->fm);
     if (idx < 0 || idx >= kFavSlots) return;
+    if (occupiedOnly && !fav_used(in, idx)) return;
     if (fav_used(in, idx)) load_patch(in, in->fav_patch[idx], -1, 0);
     in->fav_current = idx;            // an empty slot shows as picked, nothing loads
     in->fav_stamp = in->load_gen;
@@ -980,6 +981,7 @@ void eng_set(void *p, const char *key, const char *val) {
     if (!strcmp(key, "random_patch")) { if (press) random_patch(in); return; }
     if (!strcmp(key, "fav_delete")) { if (press) { fav_delete(in); in->bump(); } return; }
     if (!strcmp(key, "favourite")) { fav_pick(in, atoi(val)); return; }
+    if (!strcmp(key, "pad_favourite")) { fav_pick(in, atoi(val), true); return; }
     if (!strcmp(key, "gain")) { in->gain = clampi(atoi(val), 10, 400); return; }
     if (!strcmp(key, "state")) { restore_state(in, val); return; }
     for (int i = 0; i < NR_NUM_MULTI; i++)

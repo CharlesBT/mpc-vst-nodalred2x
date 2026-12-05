@@ -59,6 +59,8 @@ Your ROM goes in the plugin folder's `nodalred2x/roms/` (the zip already has the
 | Older format, with `install.sh` | By hand: with `scp`, over USB, or with the MPC's file browser. |
 
 ### Upgrading
+
+Before upgrading from 0.2.0, back up `favourites.dat`. Version 0.3.0 reads the old file and writes a new format the first time you edit a favourite. To go back to 0.2.0 after editing a favourite, restore the backup alongside the old plugin.
 - **SDK format:** copy the new folder over the old one (merge it, don't delete the old folder first) so your ROM and your sound sets and favourites stay.
   From a 0.1.0 install copied by hand: the new folder adds `nodalred2x/`, and the plugin then reads that instead of the old
   `VST/nodalred2x/`, so move `roms/`, `banks/` and your favourites from `VST/nodalred2x/` into `nodalred2x/`.
@@ -113,6 +115,8 @@ old folder over the new one: that would put the old version of the plugin back t
 Then remove NodalRed2x from its tracks and add it again (or reopen the project), so it reads the restored files.
 
 ## Tips
+
+- To recall the plugin's favourites with MPC pads, stop the transport, select **Chromatic** in **Pad Perform**, and set pad 1 to C0. On **BANKS**, choose a range under **PAD FAVOURITES**. Empty slots keep the current sound. Set the range to **Off** to play those notes again. The range resets to **Off** when you open a saved project.
 - Notes from the MPC play part A on MIDI channel 1.
 - A MIDI program change picks a sound from the current bank; bank select (CC 0) picks the bank.
 - **RELOAD** reverts the edits to the stored sound. **PANIC** stops stuck notes.
