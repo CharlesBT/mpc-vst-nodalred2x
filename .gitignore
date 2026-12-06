@@ -8,3 +8,4 @@ data/
 skins/
 __pycache__/
 /tests/data/legacy-0.1.0.chunk
+.tmp/
