@@ -158,6 +158,15 @@ struct Bounce {
 struct Sound { std::string name; Patch p; };
 struct Bank { std::string name; std::vector<Sound> sounds; };
 
+struct Favourites {
+    std::mutex mutex;
+    int count = 0;
+    unsigned generation = 0;
+    char names[kFavSlots][24] = {};
+    Patch patches[kFavSlots]{};
+    unsigned slotGeneration[kFavSlots] = {};
+};
+
 struct Inst {
     std::string dir;
     std::unique_ptr<FILE, decltype(&fclose)> log{nullptr, &fclose};
@@ -213,14 +222,12 @@ struct Inst {
     std::atomic<double> host_bpm{0.0}, host_ppq{-1.0};
     std::atomic<bool> host_playing{false};
 
-    std::mutex fm;
-    int fav_count = 0, fav_current = -1;
-    unsigned fav_gen = 0;
+    std::shared_ptr<Favourites> favourites;
+    int fav_current = -1;
     uint32_t fav_stamp = 0;
-    char fav_name[kFavSlots][24] = {};
-    Patch fav_patch[kFavSlots];
+    unsigned fav_slot_generation = 0;
     std::atomic<long long> fav_list_ms{-100000};
-    Patch fav_pend{};                 // +FAV: the sound as it was when the naming keyboard opened (under fm)
+    Patch fav_pend{};                 // +FAV: the sound at keyboard open (under the favourites mutex)
     bool fav_pend_ok = false;
     uint32_t rng = 0x9e3779b9u;
     std::mutex stm;
@@ -749,21 +756,20 @@ void emu_main(Inst *in) {
     dev.reset();
 }
 
-/* ------------------------------------------------------------------ favourites: "NRFAV1\n\0", then 24 name bytes + 66 parameter bytes each */
+/* ------------------------------------------------------------------ favourites: versioned header, then 24 name bytes + 66 parameter bytes per slot */
 const char kFavMagic[8] = {'N', 'R', 'F', 'A', 'V', '2', '\n', 0};
 // Version 1 records were contiguous. Version 2 keeps the record index and uses an empty name for a vacant slot.
 int fav_first_free(const Inst *in) {
-    for (int i = 0; i < kFavSlots; ++i) if (!in->fav_name[i][0]) return i;
+    for (int i = 0; i < kFavSlots; ++i) if (!in->favourites->names[i][0]) return i;
     return kFavSlots;
 }
 bool fav_used(const Inst *in, int i) {
-    return i >= 0 && i < kFavSlots && in->fav_name[i][0];
+    return i >= 0 && i < kFavSlots && in->favourites->names[i][0];
 }
 
 std::string fav_path(Inst *in) { return in->dir + "/favourites.dat"; }
 
-void fav_load(Inst *in) {
-    std::lock_guard<std::mutex> l(in->fm);
+void fav_load(Inst *in) {            // before the store is shared
     FILE *f = fopen(fav_path(in).c_str(), "rb");
     if (!f) return;
     char magic[8];
@@ -774,20 +780,42 @@ void fav_load(Inst *in) {
             for (int i = 0; i < kFavSlots; ++i) {
                 char name[24];
                 if (fread(name, 1, sizeof name, f) != sizeof name ||
-                    fread(in->fav_patch[i].data(), 1, kNumBytes, f) != kNumBytes) break;
+                    fread(in->favourites->patches[i].data(), 1, kNumBytes, f) != kNumBytes) break;
                 name[23] = 0;
                 if (!name[0] && legacy) snprintf(name, sizeof name, "Favourite %d", i + 1);
                 if (!name[0]) continue;
-                memcpy(in->fav_name[i], name, sizeof name);
-                ++in->fav_count;
+                memcpy(in->favourites->names[i], name, sizeof name);
+                ++in->favourites->count;
             }
         }
     }
     fclose(f);
-    ++in->fav_gen;
+    ++in->favourites->generation;
 }
 
-bool fav_write(Inst *in) {            // under fm
+void attach_favourites(Inst *in) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::weak_ptr<Favourites>> stores;
+    std::error_code ec;
+    const auto resolved = std::filesystem::weakly_canonical(fav_path(in), ec);
+    const std::string path = ec ? fav_path(in) : resolved.string();
+    std::lock_guard<std::mutex> lock(mutex);
+    auto &entry = stores[path];
+    in->favourites = entry.lock();
+    if (!in->favourites) {
+        in->favourites = std::make_shared<Favourites>();
+        fav_load(in);
+        entry = in->favourites;
+    }
+}
+
+bool fav_is_current(const Inst *in) { // under the favourites mutex
+    const int slot = in->fav_current;
+    return slot >= 0 && in->fav_stamp == in->load_gen &&
+        in->fav_slot_generation == in->favourites->slotGeneration[slot];
+}
+
+bool fav_write(Inst *in) {            // under the favourites mutex
     const std::string path = fav_path(in), tmp = path + ".tmp";
     FILE *f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
@@ -796,12 +824,12 @@ bool fav_write(Inst *in) {            // under fm
     while (end > 0 && !fav_used(in, end - 1)) --end;
     const unsigned char empty[kNumBytes] = {};
     for (int i = 0; ok && i < end; ++i) {
-        const void *data = fav_used(in, i) ? static_cast<const void *>(in->fav_patch[i].data()) : empty;
-        ok = fwrite(in->fav_name[i], 1, 24, f) == 24 && fwrite(data, 1, kNumBytes, f) == kNumBytes;
+        const void *data = fav_used(in, i) ? static_cast<const void *>(in->favourites->patches[i].data()) : empty;
+        ok = fwrite(in->favourites->names[i], 1, 24, f) == 24 && fwrite(data, 1, kNumBytes, f) == kNumBytes;
     }
     ok = (fclose(f) == 0) && ok;
     if (!ok || rename(tmp.c_str(), path.c_str()) != 0) return false;
-    ++in->fav_gen;
+    ++in->favourites->generation;
     return true;
 }
 
@@ -809,8 +837,8 @@ std::string sound_name(Inst *in, int b, int p);
 
 void fav_store(Inst *in, const Patch &data, const char *name, bool rename_existing) {
     // Caller holds fm. Keep a recalled legacy duplicate in its original slot.
-    const auto matches = [&](int i) { return fav_used(in, i) && (in->fav_patch[i] == data); };
-    int slot = in->fav_stamp == in->load_gen && matches(in->fav_current) ? in->fav_current : -1;
+    const auto matches = [&](int i) { return fav_used(in, i) && (in->favourites->patches[i] == data); };
+    int slot = fav_is_current(in) && matches(in->fav_current) ? in->fav_current : -1;
     for (int i = 0; slot < 0 && i < kFavSlots; ++i) if (matches(i)) slot = i;
     const bool adding = slot < 0;
     if (!adding && !rename_existing) return;
@@ -818,54 +846,59 @@ void fav_store(Inst *in, const Patch &data, const char *name, bool rename_existi
     if (slot == kFavSlots) return;
 
     char previous[24];
-    memcpy(previous, in->fav_name[slot], sizeof previous);
-    memset(in->fav_name[slot], 0, sizeof previous);
-    snprintf(in->fav_name[slot], sizeof previous, "%s", name && *name ? name : "Favourite");
-    if (adding) in->fav_patch[slot] = data;
+    memcpy(previous, in->favourites->names[slot], sizeof previous);
+    memset(in->favourites->names[slot], 0, sizeof previous);
+    snprintf(in->favourites->names[slot], sizeof previous, "%s", name && *name ? name : "Favourite");
+    if (adding) in->favourites->patches[slot] = data;
     if (!fav_write(in)) {
-        memcpy(in->fav_name[slot], previous, sizeof previous);
+        memcpy(in->favourites->names[slot], previous, sizeof previous);
         return;
     }
-    if (adding) ++in->fav_count;
+    if (adding) {
+        ++in->favourites->count;
+        ++in->favourites->slotGeneration[slot];
+    }
     in->fav_current = slot;
     in->fav_stamp = in->load_gen;
+    in->fav_slot_generation = in->favourites->slotGeneration[slot];
 }
 
 void fav_save(Inst *in) {
     const Patch d = current_patch(in);
     std::string nm = sound_name(in, in->bank, in->preset);
-    std::lock_guard<std::mutex> l(in->fm);
+    std::lock_guard<std::mutex> l(in->favourites->mutex);
     fav_store(in, d, nm.c_str(), false);
 }
 
 /* +FAV with the naming keyboard: fav_begin keeps the sound as it is now, fav_save_as stores it under the typed name */
 void fav_begin(Inst *in) {
     const Patch d = current_patch(in);
-    std::lock_guard<std::mutex> l(in->fm);
+    std::lock_guard<std::mutex> l(in->favourites->mutex);
     in->fav_pend = d;
     in->fav_pend_ok = true;
 }
 
 void fav_save_as(Inst *in, const char *name) {
     const Patch current = current_patch(in);
-    std::lock_guard<std::mutex> l(in->fm);
+    std::lock_guard<std::mutex> l(in->favourites->mutex);
     const Patch data = in->fav_pend_ok ? in->fav_pend : current;
     in->fav_pend_ok = false;
     fav_store(in, data, name, true);
 }
 
 void fav_delete(Inst *in) {
-    std::lock_guard<std::mutex> l(in->fm);
+    std::lock_guard<std::mutex> l(in->favourites->mutex);
     const int slot = in->fav_current;
-    if (!fav_used(in, slot) || in->fav_stamp != in->load_gen) return;
+    if (!fav_is_current(in) || !fav_used(in, slot)) return;
     char previous[24];
-    memcpy(previous, in->fav_name[slot], sizeof previous);
-    memset(in->fav_name[slot], 0, sizeof previous);
+    memcpy(previous, in->favourites->names[slot], sizeof previous);
+    memset(in->favourites->names[slot], 0, sizeof previous);
     if (!fav_write(in)) {
-        memcpy(in->fav_name[slot], previous, sizeof previous);
+        memcpy(in->favourites->names[slot], previous, sizeof previous);
         return;
     }
-    --in->fav_count;
+    --in->favourites->count;
+    ++in->favourites->slotGeneration[slot];
     in->fav_current = -1;
 }
 
@@ -879,12 +912,13 @@ void load_patch(Inst *in, const Patch &p, int bank, int prog, const uint32_t *fr
 }
 
 void fav_pick(Inst *in, int idx, bool occupiedOnly = false) {
-    std::lock_guard<std::mutex> l(in->fm);
+    std::lock_guard<std::mutex> l(in->favourites->mutex);
     if (idx < 0 || idx >= kFavSlots) return;
     if (occupiedOnly && !fav_used(in, idx)) return;
-    if (fav_used(in, idx)) load_patch(in, in->fav_patch[idx], -1, 0);
+    if (fav_used(in, idx)) load_patch(in, in->favourites->patches[idx], -1, 0);
     in->fav_current = idx;            // an empty slot shows as picked, nothing loads
     in->fav_stamp = in->load_gen;
+    in->fav_slot_generation = in->favourites->slotGeneration[idx];
     in->bump();
 }
 
@@ -909,7 +943,7 @@ void *eng_create(const char *dir) {
     st.name = "STARTERS";
     st.sounds = starters();
     in->banks.push_back(std::move(st));
-    fav_load(in);
+    attach_favourites(in);
     scan_banks(in);
     in->th = std::thread(emu_main, in);
     return instance.release();
@@ -1079,14 +1113,17 @@ void eng_set(void *p, const char *key, const char *val) {
     if (!strcmp(key, "init_sound")) { if (press) select_sound(in, 0, 0); return; }
     if (!strcmp(key, "init_patch")) {
         if (press) {
-            int favourite = -1;
             {
-                std::lock_guard<std::mutex> l(in->fm);
-                if (in->fav_stamp == in->load_gen && fav_used(in, in->fav_current))
-                    favourite = in->fav_current;
+                std::lock_guard<std::mutex> l(in->favourites->mutex);
+                const int slot = in->fav_current;
+                if (fav_is_current(in) && fav_used(in, slot)) {
+                    load_patch(in, in->favourites->patches[slot], -1, 0);
+                    in->fav_stamp = in->load_gen;
+                    in->bump();
+                    return;
+                }
             }
-            if (favourite >= 0) fav_pick(in, favourite);
-            else select_sound(in, in->bank, in->preset);
+            select_sound(in, in->bank, in->preset);
         }
         return;
     }
@@ -1162,35 +1199,34 @@ int eng_get(void *p, const char *key, char *buf, int n) {
     }
     if (!strcmp(key, "gain")) return put(buf, n, "%d", in->gain.load());
     if (!strcmp(key, "favourite")) {      // the picked favourite while it is the sound, else the first empty slot
-        std::lock_guard<std::mutex> l(in->fm);
-        const bool cur = in->fav_current >= 0 && in->fav_stamp == in->load_gen;
-        return put(buf, n, "%d", cur ? in->fav_current : std::min(fav_first_free(in), kFavSlots - 1));
+        std::lock_guard<std::mutex> l(in->favourites->mutex);
+        return put(buf, n, "%d", fav_is_current(in) ? in->fav_current : std::min(fav_first_free(in), kFavSlots - 1));
     }
     if (!strncmp(key, "favourite:", 10)) {
         in->fav_list_ms = mono_ms();
-        std::lock_guard<std::mutex> l(in->fm);
+        std::lock_guard<std::mutex> l(in->favourites->mutex);
         const int i = atoi(key + 10);
-        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "-");
+        return put(buf, n, "%s", fav_used(in, i) ? in->favourites->names[i] : "-");
     }
     if (!strcmp(key, "bank_count")) return put(buf, n, "%d", bank_count(in));
     if (!strcmp(key, "ready")) return put(buf, n, "%d", in->ready.load() ? 1 : 0);
-    if (!strcmp(key, "fav_gen")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "%u", in->fav_gen); }
-    if (!strcmp(key, "fav_count")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "%d", in->fav_count); }
+    if (!strcmp(key, "fav_gen")) { std::lock_guard<std::mutex> l(in->favourites->mutex); return put(buf, n, "%u", in->favourites->generation); }
+    if (!strcmp(key, "fav_count")) { std::lock_guard<std::mutex> l(in->favourites->mutex); return put(buf, n, "%d", in->favourites->count); }
     if (!strncmp(key, "fav_name:", 9)) {      // the PRESET menu's names (unlike "favourite:<n>" this does not hold the CPU readout)
-        std::lock_guard<std::mutex> l(in->fm);
+        std::lock_guard<std::mutex> l(in->favourites->mutex);
         const int i = atoi(key + 9);
-        return put(buf, n, "%s", fav_used(in, i) ? in->fav_name[i] : "");
+        return put(buf, n, "%s", fav_used(in, i) ? in->favourites->names[i] : "");
     }
     if (!strcmp(key, "sound_name")) {         // the name the naming keyboard starts from: the picked favourite's, else the sound's
         std::string nm;
         {
-            std::lock_guard<std::mutex> l(in->fm);
-            if (fav_used(in, in->fav_current) && in->fav_stamp == in->load_gen) nm = in->fav_name[in->fav_current];
+            std::lock_guard<std::mutex> l(in->favourites->mutex);
+            if (fav_is_current(in) && fav_used(in, in->fav_current)) nm = in->favourites->names[in->fav_current];
         }
         if (nm.empty()) { std::lock_guard<std::mutex> l(in->sm); nm = sound_name(in, in->bank, in->preset); }
         return put(buf, n, "%s", nm.c_str());
     }
-    if (!strcmp(key, "fav_text")) { std::lock_guard<std::mutex> l(in->fm); return put(buf, n, "FAVOURITES %d / %d", in->fav_count, kFavSlots); }
+    if (!strcmp(key, "fav_text")) { std::lock_guard<std::mutex> l(in->favourites->mutex); return put(buf, n, "FAVOURITES %d / %d", in->favourites->count, kFavSlots); }
     if (!strcmp(key, "display_rev")) return put(buf, n, "%u", in->rev.load());
     if (!strcmp(key, "state")) {
         int off = put(buf, n, "{\"state_version\":1,\"bank\":%d,\"preset\":%d,\"gain\":%d", in->bank.load(), in->preset.load(), in->gain.load());

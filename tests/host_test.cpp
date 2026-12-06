@@ -22,6 +22,7 @@ extern "C" void nodalred2x_dbg_tick(AEffect*);
 extern "C" int nodalred2x_dbg_ready(AEffect*);
 extern "C" int nodalred2x_dbg_engine(AEffect*, const char*, char*, int);
 extern "C" void nodalred2x_dbg_bounce_time(AEffect*, int64_t);
+extern "C" void nodalred2x_dbg_engine_set(AEffect*, const char*, const char*);
 
 static std::atomic<int> g_automate[kNumParams];
 static std::atomic<int> g_updateDisplay{0};
@@ -202,6 +203,40 @@ static std::vector<uint8_t> chunk(AEffect* e)
     return n > 0 && p ? std::vector<uint8_t>((uint8_t*)p, (uint8_t*)p + n) : std::vector<uint8_t>();
 }
 
+static void sharedFavouritesTest()
+{
+    std::printf("== shared favourites\n");
+    AEffect* a = open("favourites A");
+    AEffect* b = open("favourites B");
+    nodalred2x_dbg_engine_set(a, "Cutoff", "21");
+    nodalred2x_dbg_engine_set(a, "fav_save_as", "From A");
+    nodalred2x_dbg_engine_set(b, "Cutoff", "77");
+    nodalred2x_dbg_engine_set(b, "fav_save_as", "From B");
+    CHECK(engi(a, "fav_count") == 2 && engi(b, "fav_count") == 2 &&
+          eng(a, "fav_name:1") == "From B" && eng(b, "fav_name:0") == "From A",
+          "both open instances share their saved slots");
+    for (int i = 0; i < 50 && (progName(a, 1) != "2 From B" || progName(b, 0) != "1 From A"); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(progName(a, 1) == "2 From B" && progName(b, 0) == "1 From A",
+          "both VST preset menus refresh");
+
+    nodalred2x_dbg_engine_set(b, "favourite", "0");
+    CHECK(engi(b, "Cutoff") == 21, "the other instance recalls the saved patch");
+    nodalred2x_dbg_engine_set(a, "fav_delete", "1");
+    nodalred2x_dbg_engine_set(a, "Cutoff", "42");
+    nodalred2x_dbg_engine_set(a, "fav_save_as", "Replacement");
+    nodalred2x_dbg_engine_set(b, "fav_delete", "1");
+    CHECK(eng(b, "fav_name:0") == "Replacement" && engi(b, "fav_count") == 2,
+          "a stale selection cannot delete a replacement in the same slot");
+    close(b);
+    close(a);
+
+    AEffect* reopened = open("favourites reopened");
+    CHECK(engi(reopened, "fav_count") == 2 && eng(reopened, "fav_name:0") == "Replacement" &&
+          eng(reopened, "fav_name:1") == "From B", "both slots persist after closing every instance");
+    close(reopened);
+}
+
 int main(int argc, char** argv)
 {
     const char* legacyPath = argc > 1 ? argv[1] : "tests/data/legacy-0.1.0.chunk";
@@ -210,6 +245,10 @@ int main(int argc, char** argv)
     const char* pf = std::getenv("MPC_PLUGIN_FOLDER");
     const std::string favFile = std::string(pf ? pf : ".") + "/nodalred2x/favourites.dat";
     std::remove(favFile.c_str());
+    if (argc > 1 && std::strcmp(argv[1], "--favourites-only") == 0) {
+        sharedFavouritesTest();
+        return g_fail ? 1 : 0;
+    }
 
     std::printf("== identity\n");
     AEffect* a = open("A");
@@ -564,6 +603,8 @@ int main(int argc, char** argv)
 
     bounceTest(44100, 4);
     bounceTest(48000, 0);
+    std::remove(favFile.c_str());
+    sharedFavouritesTest();
 
     if (g_fail) { std::printf("FAILED: %d checks\n", g_fail); return 1; }
     std::printf("OK\n");

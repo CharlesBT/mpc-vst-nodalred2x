@@ -369,6 +369,12 @@ public:
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
     void requestResync() { resync_.store(true); }
+    VstIntPtr dispatchProgram(AEffect* effect, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
+    {
+        std::lock_guard<std::mutex> lock(programMu_);
+        return mpc::detail::dispatcher(effect, opcode, index, value, ptr, opt);
+    }
+
     void hostLifecycle(VstInt32 opcode, VstIntPtr value)
     {
         if (opcode == effStopProcess || (opcode == effMainsChanged && !value)) {
@@ -540,12 +546,14 @@ private:
     }
 
     // ---- favourites: the engine's slots as the PRESET menu ------------------------------------------------------------------
-    // Names are re-read when the engine's favourite count changes (+FAV adds one, -FAV removes one and closes the gap).
+    // Names are re-read after a favourite is added, renamed or removed in any instance.
+    std::mutex programMu_;
     bool nameFavs()
     {
         char buf[64], key[24];
         bool changed = false;
         const long generation = engineGet("fav_gen", buf, sizeof buf) ? std::strtol(buf, nullptr, 10) : 0;
+        std::lock_guard<std::mutex> lock(programMu_);
         for (int i = 0; i < kFavSlots; ++i)
         {
             std::snprintf(key, sizeof key, "fav_name:%d", i);
@@ -610,7 +618,11 @@ private:
         {   // a favourite picked in the MPC's PRESET menu (not the re-pick that follows a project load: the project's sound wins);
             // otherwise the program follows the engine's "favourite"
             char b[16];
-            const int prog = currentProgram();
+            int prog;
+            {
+                std::lock_guard<std::mutex> lock(programMu_);
+                prog = currentProgram();
+            }
             if (prog != lastProgram_)
             {
                 lastProgram_ = prog;
@@ -624,7 +636,11 @@ private:
             else if (engineGet("favourite", b, sizeof b))
             {
                 const int f = std::atoi(b);
-                if (f >= 0 && f < kFavSlots && f != prog) { currentProgram_ = f; lastProgram_ = f; wantDisplay_ = true; }
+                if (f >= 0 && f < kFavSlots && f != prog)
+                {
+                    std::lock_guard<std::mutex> lock(programMu_);
+                    if (currentProgram() == prog) { currentProgram_ = f; lastProgram_ = f; wantDisplay_ = true; }
+                }
             }
         }
         {
@@ -854,25 +870,26 @@ private:
 // The same entry as MPC_PLUGIN_ENTRY, plus a wrapped effSetChunk: an "MPCP" chunk loads with engine writes held back (the engine
 // state in its extra part is the truth); a 1.x chunk (the engine's state JSON) goes to the engine as before.
 namespace {
-VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, float) = nullptr;
-
 VstIntPtr nrDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
     if (e->object) static_cast<NodalRed2xPlugin*>(e->object)->hostLifecycle(opcode, value);
+    if (e->object && (opcode == effSetProgram || opcode == effGetProgram ||
+                      opcode == effGetProgramName || opcode == effGetProgramNameIndexed))
+        return static_cast<NodalRed2xPlugin*>(e->object)->dispatchProgram(e, opcode, index, value, ptr, opt);
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
         NodalRed2xPlugin* p = static_cast<NodalRed2xPlugin*>(e->object);
         if (value >= 4 && std::memcmp(ptr, "MPCP", 4) == 0)
         {
             p->loading_.store(true);
-            const VstIntPtr r = g_origDispatcher(e, opcode, index, value, ptr, opt);
+            const VstIntPtr r = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
             p->loading_.store(false);
             p->requestResync();
             return r;
         }
         return p->loadLegacy(static_cast<const char*>(ptr), (size_t)value) ? 1 : 0;
     }
-    return g_origDispatcher(e, opcode, index, value, ptr, opt);
+    return mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
 }
 } // namespace
 
@@ -893,7 +910,6 @@ extern "C" MPC_EXPORT AEffect* VSTPluginMain(audioMasterCallback host)
 {
     if (host != nullptr && host(nullptr, audioMasterVersion, 0, 0, nullptr, 0.0f) == 0) return nullptr;   // host is VST1 only
     AEffect* e = mpc::detail::createEffect(new NodalRed2xPlugin(), host);
-    if (e && !g_origDispatcher) g_origDispatcher = e->dispatcher;
     if (e) e->dispatcher = nrDispatcher;
     return e;
 }
